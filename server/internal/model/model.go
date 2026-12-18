@@ -225,6 +225,7 @@ type PowerEvent struct {
 	Model  string `json:"model,omitempty"`  // disk model for readability
 	Action string `json:"action"`           // sleep / offline / wake / remount
 	OK     bool   `json:"ok"`               // success or failure
+	Warn   bool   `json:"warn,omitempty"`   // succeeded, but needs attention (e.g. volume not remounted)
 	Detail string `json:"detail,omitempty"` // human-readable outcome / error
 }
 

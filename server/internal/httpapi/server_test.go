@@ -15,6 +15,7 @@ import (
 type stubDiskSource struct {
 	setNoteFunc func(ctx context.Context, id, note string) (*model.Disk, error)
 	offlineFunc func(ctx context.Context, id string, confirmRaid, confirmBusyIO bool, steps collector.StepFunc) (*collector.PowerResult, error)
+	wakeFunc    func(ctx context.Context, id string, steps collector.StepFunc) (*collector.PowerResult, error)
 }
 
 func (s stubDiskSource) ListDisks(context.Context) ([]model.Disk, error)      { return nil, nil }
@@ -40,7 +41,10 @@ func (s stubDiskSource) OfflineDiskStream(ctx context.Context, id string, cr, cb
 	}
 	return nil, nil
 }
-func (s stubDiskSource) WakeDiskStream(context.Context, string, collector.StepFunc) (*collector.PowerResult, error) {
+func (s stubDiskSource) WakeDiskStream(ctx context.Context, id string, steps collector.StepFunc) (*collector.PowerResult, error) {
+	if s.wakeFunc != nil {
+		return s.wakeFunc(ctx, id, steps)
+	}
 	return nil, nil
 }
 func (s stubDiskSource) PowerLog(context.Context, int) ([]model.PowerEvent, error) { return nil, nil }
@@ -215,5 +219,22 @@ func TestPowerStreamEmitsStructuredErrKind(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"errKind":"disk_busy"`) {
 		t.Fatalf("SSE payload missing structured errKind: %s", rec.Body.String())
+	}
+}
+
+func TestPowerStreamWakeWarnPayload(t *testing.T) {
+	src := stubDiskSource{
+		wakeFunc: func(context.Context, string, collector.StepFunc) (*collector.PowerResult, error) {
+			return &collector.PowerResult{OK: true, Warn: true, Message: "sdb 已唤醒上线；提示：以下原有存储空间暂未回挂: /vol6"}, nil
+		},
+	}
+	s := New(config.Config{}, src, nil, false)
+	req := httptest.NewRequest("POST", "/api/disks/sdb/wake", strings.NewReader(`{}`))
+	req.Header.Set("Accept", "text/event-stream")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `"ok":true`) || !strings.Contains(body, `"warn":true`) || !strings.Contains(body, "已唤醒上线") {
+		t.Fatalf("SSE wake warn payload missing: status=%d body=%s", rec.Code, body)
 	}
 }

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.4.0-44d0c7">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.5.0-44d0c7">
   <img alt="Platform" src="https://img.shields.io/badge/platform-fnOS%20x86__64-147d8f">
   <img alt="Stack" src="https://img.shields.io/badge/stack-Go%20%2B%20Vue%203-80d98b">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-6f8090">

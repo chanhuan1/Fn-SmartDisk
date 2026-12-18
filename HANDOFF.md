@@ -1,7 +1,7 @@
 # 磁盘高级管理 交接文档
 
 > 飞牛 fnOS 磁盘高级管理 · 交接给下一位开发者 / 维护者
-> 版本 v1.4.0（全栈稳定性修复、界面交互升级与全新介绍页）
+> 版本 v1.5.0（唤醒提示语义修复、全栈稳定性升级与全新介绍页）
 
 > 仓库：<https://github.com/chanhuan1/Fn-SmartDisk> · 在线介绍页：<https://fn-smartdisk.pages.dev>
 
@@ -45,7 +45,7 @@
 
 | 项 | 状态 |
 |----|------|
-| 安装包 | `SmartDisk/SmartDisk.fpk`（x86-64，版本 1.4.0），可手动安装 |
+| 安装包 | `SmartDisk/SmartDisk.fpk`（x86-64，版本 1.5.0），可手动安装 |
 | 统一网关 | **已接入**（iframe 桌面窗口走 `/app/SmartDisk` → Unix Socket） |
 | 电源控制 | **已实现**（深度下线/唤醒 + 确认弹窗 + 阵列/系统盘保护 + SSE 实时步骤日志 + 操作日志面板），UI 截图验证通过 |
 | 单元/集成测试 | 全部通过（`smart`、`collector` 含 mock 端到端） |
@@ -59,6 +59,14 @@
 
 **跨平台复验（Windows）：** 用项目自带 Go 1.27.2 可完成 `linux/amd64` 全量交叉编译与 `smart` / `config` 单测；`collector` / `httpapi` 含 `syscall.Umask` 等 Unix 调用，完整 `go test -race` 需在 macOS / Linux 或 Linux 容器执行。
 
+### 1.5.0 变更（唤醒提示语义修复）
+
+修复「磁盘实际上已经唤醒，但操作日志显示失败」的问题：`wake()` 现区分三态——`ok=true, warn=false` 为成功，`ok=true, warn=true` 为提示，`ok=false` 为失败。
+
+- **降级唤醒改为提示**：磁盘已上线，但存在原有存储空间未回挂（如 `/vol6`）或部分挂载点恢复失败时，`PowerResult.Warn` / `PowerEvent.Warn` 记为 `warn:true`，唤醒主事件 `ok=true`；操作日志显示琥珀色「提示」并保留手动挂载 / `mdadm --assemble` 说明。单独失败的 `remount` 事件仍如实记为失败。
+- **旧日志自动归一化**：`loadPowerLogStore` 加载 `power-events.json` 时，把旧版写入的 `action=wake, ok=false` 且 detail 含「已唤醒上线」的记录转为 `ok+warn`；真正失败（写入 `running` 失败、起旋超时、持久化失败等）保持不变。前端 `evStatus` 对旧数据提供同样的兜底。
+- **界面与 SSE**：Power 页操作日志状态徽标分「成功 / 提示 / 失败」三类（提示为 `--warn` 琥珀色）；`wake` 的 SSE 最终帧带 `warn:true`，Power 页与详情页的唤醒结果 toast / 提示条按 `warn` 使用琥珀色样式。
+- **发布配套**：版本号统一升至 `1.5.0`；重新打包 `SmartDisk/SmartDisk.fpk`，GitHub Release 与 Cloudflare Pages 直链 `/SmartDisk.fpk` 同步更新。包含 v1.4.0 全部稳定性修复、界面交互升级与新版产品介绍页。
 ### 1.4.0 变更（全栈稳定性修复与界面交互升级）
 
 后端、脚本与站点完成 23 项 bug 修复与加固（包括并发采集与电源状态机竞态修复、存储链多分支识别、SMART 解析边界修复、IPC/HTTP 鉴权与资源清理强化等）；前端落地 14 项 UI/UX 升级：总览页支持按状态筛选与多维排序并修正骨架屏高度；详情页增加区块快速跳转、型号/序列号/WWN 一键复制、触屏友好 SMART 说明、多分支树形存储链、温度区间高亮与刻度标注及无闪烁原地刷新；电源页补齐移动端卷与容量展示、禁用原因可见提示、日志清空二次确认及直达详情跳转；统一导航层级、按钮色系 Token 与键盘可访问性。站点介绍页同步重做为单文件产品发布页：以「让冷备盘真正停下来」为主线，采用暗 / 亮 / 灰交替的 Apple 式长页节奏（Hero → 普通待机对比 → 四步流程 → 保护规则 → Bento → 对比表 → 安装下载 → FAQ → 收尾 CTA），并在 Hero 内嵌可点击的 4 盘位 fnOS 仿真面板：sdb 冷备盘走完整「深度休眠 → 四步日志 → 已下线 → 唤醒」流程，sdc 必须勾选 RAID 降级与读写风险双重确认，sda 系统盘与 nvme0 SSD 禁用；全部 CSS / JS / SVG 内联，无外链资源，保留 teal 品牌色与 GitHub Release 下载统计；主下载按钮走 Cloudflare Pages 同源直链 `/SmartDisk.fpk`（部署时由工作流从 `SmartDisk/SmartDisk.fpk` 暂存），GitHub Releases 作为备用入口。
@@ -77,7 +85,7 @@
 
 ### 1.2.0 能力基线
 
-面向用户的应用名称为「磁盘高级管理」，应用及安装包版本统一为 `1.4.0`。内部 `appname`、`desktop_applaunchname` 和 `/app/SmartDisk` 网关路径保持原值。
+面向用户的应用名称为「磁盘高级管理」，应用及安装包版本统一为 `1.5.0`。内部 `appname`、`desktop_applaunchname` 和 `/app/SmartDisk` 网关路径保持原值。
 
 版本内容整合了此前开发过程中的全部能力：全介质磁盘健康检测、SSD 剩余寿命与主控识别、完整中文 SMART、链路与 btrfs 错误、电源控制（深度下线/唤醒 + 独立的 `confirmRaid` 与 `confirmBusyIO` 确认语义）、界面体验优化、休眠盘安全采集与磁盘备注。该语义贯通本地模式、分离 IPC、HTTP/SSE 与前端确认弹窗，并有回归测试覆盖。
 
@@ -248,7 +256,7 @@
 - **挂载点路径校验**（`validateMountPoint`）：umount/mount 以 root 运行，拒绝非绝对路径、`..`、空格/分号/管道/`$` 等字符，防止 hibernate 映射被篡改后注入命令。
 - **懒卸载（`umount -l`）**：fnOS 的 `trim_file_monit` 对每个卷都保持只读目录句柄，严格 `umount` 必返回 EBUSY。先 `sync` 刷盘后用懒卸载摘掉挂载点，内核在句柄释放后完成清理——这是社区冷备方案的通行做法，对只读监控句柄无数据风险。
 - **电源操作串行化**（`wakeMu`）：Sleep/Offline/Wake 全局互斥，防并发把状态机打乱。
-- **降级卷告警**：唤醒后逐项比较下线前的全部挂载卷，只要任意一个未恢复就在结果和日志中标注；下线时本来无卷的冷备盘不会误报。
+- **降级卷告警（提示非失败）**：唤醒后逐项比较下线前的全部挂载卷，只要任意一个未恢复，或存在部分挂载恢复失败，唤醒结果仍记为成功但带 `warn:true`（`PowerResult.Warn` / `PowerEvent.Warn`），日志界面显示琥珀色「提示」并保留待手动挂载说明；下线时本来无卷的冷备盘不会误报。旧版本写下的 `ok=false`「…已唤醒上线…」日志在 `loadPowerLogStore` 中自动归一化为 `ok+warn`，真正失败（如写入 running 失败）仍为失败。
 - **读写活动检测 + 二次确认**：下线前读两次 `/proc/diskstats`（`diskIOActive`，间隔 300ms），若该盘读+写扇区计数在涨，返回 `ErrDiskBusy`(409) 拒绝下线；前端弹「正在读写，强制下线可能丢数据」强确认框，勾选后才放行。探测失败时安全降级为不拦。
 - **补挂载失败保留下线标记**：唤醒时若有挂载点恢复失败，磁盘在面板仍显示「已下线」可重试唤醒，不会静默从列表消失。
 - **唤醒重扫顺序**：`running` → 等待设备节点出现 → `rescan`（先等设备是阵列成员，再重扫读分区表，利于内核重组阵列）。
@@ -259,7 +267,7 @@
 
 **API：** `POST /api/disks/refresh` 执行全盘刷新；`POST /api/disks/{id}/refresh` 只刷新单盘。`GET /api/topology` 复用安全采集缓存。健康、拓扑、日志和详情仅接受 GET；备注与电源请求体有限长。电源接口为 `POST /api/disks/{id}/sleep|offline|wake`，错误保持 403/409/400 语义。`Disk.Chain[].depth` 表示分支层级，`Disk.writeSource` 记录累计写入量换算来源。
 
-**操作日志（`collector/powerlog.go`）：** 每次操作记录一条**汇总** `PowerEvent{time, diskId, model, action, ok, detail}`（逐步的实时步骤只经 SSE 推到确认弹窗，**不写入持久化日志**——面板一次操作一行，保持简洁）。环形保留最近 200 条，持久化到 `${TRIM_PKGVAR}/power-events.json`（`SMARTDISK_DATA_DIR` 覆盖）。已下线的盘在状态徽标下额外显示「已下线 x 时间」（`Disk.OfflineAt`）。
+**操作日志（`collector/powerlog.go`）：** 每次操作记录一条**汇总** `PowerEvent{time, diskId, model, action, ok, warn, detail}`（界面状态分「成功 / 提示 / 失败」：`ok && !warn`=成功，`ok && warn`=提示，`!ok`=失败；逐步的实时步骤只经 SSE 推到确认弹窗，**不写入持久化日志**——面板一次操作一行，保持简洁）。环形保留最近 200 条，持久化到 `${TRIM_PKGVAR}/power-events.json`（`SMARTDISK_DATA_DIR` 覆盖）。已下线的盘在状态徽标下额外显示「已下线 x 时间」（`Disk.OfflineAt`）。
 
 **UI：** 顶栏「电源控制」Tab（全列表 + 状态徽标 + 操作按钮，禁用态 tooltip 显示原因；顶部横幅提示「固态硬盘不能休眠，仅机械硬盘可休眠」）；总览卡片右上角实时电源状态芯片（运行中/休眠/已下线，带呼吸点）；详情页头部电源状态徽标 + 深度下线/唤醒按钮 + 单盘刷新按钮；唤醒按钮为亮薄荷绿（明显可点）；`components/PowerConfirm.vue` 统一确认弹窗（下线强确认列卷+风险+阵列勾选 / IO 确认 / 唤醒起旋等待 + 实时步骤日志 + 挂载硬盘提示）。「刷新」入口语义：总览顶部=全量重采（**不唤醒**——旋转盘统一走 `smartctl -n standby` 无唤醒探测，休眠盘标记 `smartDeferred` 等待逐盘确认），详情页=只刷该盘。
 
@@ -466,7 +474,7 @@ iframe 网关已修通，但**解析器面对的是千差万别的真实盘**，
 - 下载统计：`#release-download-total` / `#release-download-breakdown` 由页面底部第二段 `<script>` 调用 GitHub Releases API 并缓存 localStorage 15 分钟；请求失败时降级显示「下载统计暂不可用」，不影响页面其余部分。
 - 本地验收：对 `site/` 起静态服务（例如 `npx wrangler pages dev site`），按桌面 1440、手机 390 视口截图检查；交互必须实际点一遍 sdb 深度休眠→唤醒、sdc 双重确认、取消与重置演示，并检查无横向溢出、无 JS 报错、键盘 Tab / Esc 可用。
 
-> 说明：介绍页是**宣传、下载与新手安装指引**，不承载应用运行时逻辑；版本号、下载按钮与安装文案需与应用 `manifest`（当前 v1.4.0）保持同步。
+> 说明：介绍页是**宣传、下载与新手安装指引**，不承载应用运行时逻辑；版本号、下载按钮与安装文案需与应用 `manifest`（当前 v1.5.0）保持同步。
 
 ---
 

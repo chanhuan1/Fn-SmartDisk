@@ -445,7 +445,7 @@ function powerStateText(s?: string): string {
 
 // --- power control ---
 const pwModal = ref<"offline" | "wake" | null>(null);
-const pwToast = ref<{ ok: boolean; msg: string } | null>(null);
+const pwToast = ref<{ ok: boolean; warn?: boolean; msg: string } | null>(null);
 let toastTimer = 0;
 
 // Offline button tooltip: spell out the blast radius of the action.
@@ -473,11 +473,11 @@ const pwSummary = computed<Summary | null>(() => {
     needsRaidConfirm: x.needsRaidConfirm,
   };
 });
-async function onPwDone(ok: boolean, message: string) {
+async function onPwDone(ok: boolean, message: string, warn = false) {
   // PowerConfirm keeps itself open on failure; on success we close + reload.
   if (ok) {
     pwModal.value = null;
-    pwToast.value = { ok, msg: message };
+    pwToast.value = { ok, warn, msg: message };
     if (toastTimer) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => (pwToast.value = null), 5000);
     await load(); // power operation already patched the cached disk state
@@ -583,7 +583,7 @@ const dataIsStale = computed(() => {
         <button type="button" class="btn sm" @click="confirmSmartRead = true">读取 SMART</button>
       </div>
 
-      <div v-if="pwToast" class="pw-note" :class="pwToast.ok ? 'ok' : 'err'">{{ pwToast.msg }}</div>
+      <div v-if="pwToast" class="pw-note" :class="pwToast.warn ? 'warn' : (pwToast.ok ? 'ok' : 'err')">{{ pwToast.msg }}</div>
 
       <!-- metric cards: usage intensity group -->
       <div id="sec-metrics" class="metric-group jump-target">使用强度</div>
@@ -1213,4 +1213,6 @@ const dataIsStale = computed(() => {
 .pw-note { margin-bottom: 16px; padding: 11px 14px; border-radius: 9px; font-size: 13px; font-weight: 600; }
 .pw-note.ok { background: rgba(67,201,117,.12); border: 1px solid rgba(67,201,117,.4); color: var(--good); }
 .pw-note.err { background: rgba(236,91,82,.12); border: 1px solid rgba(236,91,82,.4); color: var(--crit); }
+.pw-note.warn { background: rgba(232,168,62,.12); border: 1px solid rgba(232,168,62,.4); color: var(--warn); }
 </style>
+

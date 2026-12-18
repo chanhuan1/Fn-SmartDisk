@@ -18,7 +18,7 @@ const data = ref<Overview | null>(null);
 const loading = ref(true);
 const refreshing = ref(false);
 const fetchError = ref<string | null>(null);
-const toast = ref<{ ok: boolean; msg: string } | null>(null);
+const toast = ref<{ ok: boolean; warn?: boolean; msg: string } | null>(null);
 const events = ref<PowerEvent[]>([]);
 const showLog = ref(true);
 const clearingLog = ref(false);
@@ -36,8 +36,8 @@ function resetClearConfirm() {
   }
 }
 
-function showToast(ok: boolean, msg: string, ms = 5000) {
-  toast.value = { ok, msg };
+function showToast(ok: boolean, msg: string, ms = 5000, warn = false) {
+  toast.value = { ok, warn, msg };
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => (toast.value = null), ms);
 }
@@ -82,11 +82,11 @@ const modal = ref<{ disk: Summary; action: "offline" | "wake" } | null>(null);
 function ask(d: Summary, action: "offline" | "wake") {
   modal.value = { disk: d, action };
 }
-async function onDone(ok: boolean, message: string) {
+async function onDone(ok: boolean, message: string, warn = false) {
   // Keep the modal open on failure so the user sees the error; close on ok.
   if (ok) {
     modal.value = null;
-    showToast(ok, message, 5000);
+    showToast(ok, message, 5000, warn);
     await load(); // power operation already patched the cached overview
   }
 }
@@ -106,6 +106,19 @@ const actionMeta: Record<string, { text: string; cls: string }> = {
 };
 function evAction(a: string) {
   return actionMeta[a] ?? { text: a, cls: "unk" };
+}
+
+// Power-log status badge: ok → 成功, warn → 提示, failure → 失败.
+// Legacy wake rows written before the warn flag existed (ok=false but the detail
+// proves the disk came online) are shown as 提示 rather than 失败.
+function evStatus(e: PowerEvent): "ok" | "warn" | "fail" {
+  if (e.warn) return "warn";
+  if (!e.ok && e.action === "wake" && (e.detail || "").includes("已唤醒上线")) return "warn";
+  return e.ok ? "ok" : "fail";
+}
+function evStatusText(e: PowerEvent): string {
+  const s = evStatus(e);
+  return s === "ok" ? "成功" : s === "warn" ? "提示" : "失败";
 }
 
 async function clearLog() {
@@ -152,7 +165,7 @@ async function clearLog() {
       </button>
     </div>
 
-    <div v-if="toast" class="pw-toast" :class="toast.ok ? 'ok' : 'err'" role="status">{{ toast.msg }}</div>
+    <div v-if="toast" class="pw-toast" :class="toast.warn ? 'warn' : (toast.ok ? 'ok' : 'err')" role="status">{{ toast.msg }}</div>
 
     <SkeletonCards v-if="loading" kind="power" />
 
@@ -265,7 +278,7 @@ async function clearLog() {
               <b>{{ e.diskId }}</b>
               <span v-if="e.model" class="lm"> {{ e.model }}</span>
             </span>
-            <span class="ls" :class="e.ok ? 'ok' : 'fail'">{{ e.ok ? "成功" : "失败" }}</span>
+            <span class="ls" :class="evStatus(e)">{{ evStatusText(e) }}</span>
             <span class="lx">{{ e.detail || "—" }}</span>
           </div>
         </div>
@@ -303,6 +316,7 @@ async function clearLog() {
 }
 .pw-toast.ok { background: rgba(18, 42, 29, .92); border: 1px solid rgba(67,201,117,.45); color: var(--good); }
 .pw-toast.err { background: rgba(48, 20, 22, .92); border: 1px solid rgba(236,91,82,.45); color: var(--crit); }
+.pw-toast.warn { background: rgba(44, 34, 16, .92); border: 1px solid rgba(232,168,62,.45); color: var(--warn); }
 
 .pw-table { background: linear-gradient(180deg, var(--panel-2), var(--panel)); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .pw-empty { padding: 28px; text-align: center; color: var(--ink-3); font-size: 13px; }
@@ -399,6 +413,7 @@ async function clearLog() {
 .pw-logrow .lm { color: var(--ink-3); font-size: 11.5px; }
 .pw-logrow .ls { font-weight: 700; font-size: 11.5px; }
 .pw-logrow .ls.ok { color: var(--good); }
+.pw-logrow .ls.warn { color: var(--warn); }
 .pw-logrow .ls.fail { color: var(--crit); }
 .pw-logrow .lx { color: var(--ink-2); font-size: 12px; white-space: normal; word-break: break-all; overflow-wrap: anywhere; }
 @media (max-width: 860px) {
@@ -429,3 +444,4 @@ async function clearLog() {
   .pw-logrow { padding: 8px 12px; }
 }
 </style>
+

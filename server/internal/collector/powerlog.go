@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,9 +30,26 @@ func loadPowerLogStore(path string) *powerLogStore {
 	}
 	var list []model.PowerEvent
 	if json.Unmarshal(b, &list) == nil {
+		for i := range list {
+			normalizeLegacyPowerEvent(&list[i])
+		}
 		s.evt = list
 	}
 	return s
+}
+
+// normalizeLegacyPowerEvent repairs wake records written by older builds that
+// logged a successful wake as a failure (ok=false) whenever a volume was
+// missing. The disk did come online, so those entries are warnings, not
+// failures. Genuine failures (e.g. "写入 running 失败") are left untouched.
+func normalizeLegacyPowerEvent(e *model.PowerEvent) {
+	if e == nil || e.Action != "wake" || e.OK {
+		return
+	}
+	if strings.Contains(e.Detail, "已唤醒上线") {
+		e.OK = true
+		e.Warn = true
+	}
 }
 
 // add appends an event and persists (capped at powerLogMax, dropping oldest).

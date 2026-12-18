@@ -30,6 +30,7 @@ var (
 // PowerResult is returned by Sleep/Offline/Wake.
 type PowerResult struct {
 	OK      bool        `json:"ok"`
+	Warn    bool        `json:"warn,omitempty"`
 	Message string      `json:"message"`
 	Disk    *model.Disk `json:"disk,omitempty"`
 }
@@ -140,10 +141,19 @@ func (c *Collector) Sleep(ctx context.Context, id string) (*PowerResult, error) 
 
 // logPower appends a power-control event. Safe to call with a nil disk.
 func (c *Collector) logPower(d *model.Disk, action string, ok bool, detail string) {
+	c.appendPowerEvent(d, model.PowerEvent{Action: action, OK: ok, Detail: detail})
+}
+
+// logPowerWarn appends a successful event that needs operator attention,
+// e.g. the disk woke up but some previously mounted volumes did not return.
+func (c *Collector) logPowerWarn(d *model.Disk, action, detail string) {
+	c.appendPowerEvent(d, model.PowerEvent{Action: action, OK: true, Warn: true, Detail: detail})
+}
+
+func (c *Collector) appendPowerEvent(d *model.Disk, e model.PowerEvent) {
 	if c.powerLog == nil {
 		return
 	}
-	e := model.PowerEvent{Action: action, OK: ok, Detail: detail}
 	if d != nil {
 		e.DiskID = d.ID
 		e.Model = d.Model
@@ -418,15 +428,22 @@ func (c *Collector) wake(ctx context.Context, id string, steps stepEmitter) (*Po
 	if len(remountErrs) > 0 {
 		msg += "（部分挂载点恢复失败: " + strings.Join(remountErrs, "; ") + "）"
 	}
-	// Log wake + any remount outcome.
-	c.logPower(wakeDisk, "wake", len(remountErrs) == 0 && !degraded, msg)
+	// The disk itself came online: missing auto-mounts are a warning (提示),
+	// never a failed wake. Keep per-mount failures as their own failed remount
+	// rows, but the wake summary stays ok+warn.
+	wakeWarn := len(remountErrs) > 0 || degraded
+	if wakeWarn {
+		c.logPowerWarn(wakeDisk, "wake", msg)
+	} else {
+		c.logPower(wakeDisk, "wake", true, msg)
+	}
 	for _, mp := range remounted {
 		c.logPower(wakeDisk, "remount", true, "补挂载 "+mp)
 	}
 	for _, re := range remountErrs {
 		c.logPower(wakeDisk, "remount", false, re)
 	}
-	return &PowerResult{OK: true, Message: msg, Disk: d}, nil
+	return &PowerResult{OK: true, Warn: wakeWarn, Message: msg, Disk: d}, nil
 }
 
 func expectedVolumePaths(rec *HibernateRecord) []string {

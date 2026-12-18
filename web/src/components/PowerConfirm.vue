@@ -12,7 +12,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   (e: "close"): void;
-  (e: "done", ok: boolean, message: string): void;
+  (e: "done", ok: boolean, message: string, warn?: boolean): void;
 }>();
 
 const busy = ref(false);
@@ -98,7 +98,7 @@ async function run() {
       );
     }
     else res = await api.wakeStream(props.disk.id, pushStep);
-    emit("done", true, res.message);
+    emit("done", true, res.message, !!res.warn);
   } catch (e: any) {
     const pe = e as PowerError | undefined;
     const msg = pe?.message || "操作失败";
@@ -281,3 +281,4 @@ async function run() {
   .pc-foot .btn { justify-content: center; }
 }
 </style>
+

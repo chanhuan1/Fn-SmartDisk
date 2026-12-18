@@ -121,3 +121,34 @@ func TestLoadMergesDuplicateRecords(t *testing.T) {
 		t.Fatalf("duplicate records not deduped: %d keys", n)
 	}
 }
+
+func TestPowerLogNormalizesLegacyWakeWarning(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "events.json")
+	legacy := `[
+	  {"time":1763786040,"diskId":"sdb","model":"ST500DM002-1BD142","action":"wake","ok":false,"detail":"sdb 已唤醒上线；提示：以下原有存储空间暂未回挂: /vol6（可能需在存储管理手动挂载，或阵列未自动重组需 mdadm --assemble）"},
+	  {"time":1763786100,"diskId":"sdb","action":"wake","ok":false,"detail":"写入 running 失败: permission denied"}
+	]`
+	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evts := loadPowerLogStore(p).list(0)
+	if len(evts) != 2 {
+		t.Fatalf("want 2 events, got %d", len(evts))
+	}
+	var warnEvt, failEvt *model.PowerEvent
+	for i := range evts {
+		switch evts[i].Time {
+		case 1763786040:
+			warnEvt = &evts[i]
+		case 1763786100:
+			failEvt = &evts[i]
+		}
+	}
+	if warnEvt == nil || !warnEvt.OK || !warnEvt.Warn {
+		t.Fatalf("legacy degraded wake must normalize to ok+warn: %+v", warnEvt)
+	}
+	if failEvt == nil || failEvt.OK || failEvt.Warn {
+		t.Fatalf("genuine wake failure must stay failed: %+v", failEvt)
+	}
+}

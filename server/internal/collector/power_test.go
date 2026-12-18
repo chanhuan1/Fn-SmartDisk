@@ -516,8 +516,12 @@ func TestWakeRemountFailureKeepsOfflineFlag(t *testing.T) {
 	}
 	delete(r2.resp, "mount")
 	c.run = r2
-	if _, err := c.Wake(context.Background(), "sda"); err != nil {
+	res, err := c.Wake(context.Background(), "sda")
+	if err != nil {
 		t.Fatalf("Wake: %v", err)
+	}
+	if !res.OK || !res.Warn {
+		t.Fatalf("remount-failed wake must be ok+warn: %+v", res)
 	}
 	rec := c.hibernate.get("sn:WD-WX11")
 	if rec == nil {
@@ -525,6 +529,17 @@ func TestWakeRemountFailureKeepsOfflineFlag(t *testing.T) {
 	}
 	if !rec.Offline {
 		t.Fatalf("remount failure must keep Offline flag, got Offline=false")
+	}
+	evts := c.PowerEvents(0)
+	var wakeEvt *model.PowerEvent
+	for i := range evts {
+		if evts[i].Action == "wake" {
+			wakeEvt = &evts[i]
+			break
+		}
+	}
+	if wakeEvt == nil || !wakeEvt.OK || !wakeEvt.Warn {
+		t.Fatalf("remount-failed wake must log ok+warn: %+v", wakeEvt)
 	}
 }
 
@@ -555,7 +570,10 @@ func TestWakeRaidDegradedWarns(t *testing.T) {
 	if !strings.Contains(res.Message, "存储空间暂未回挂") {
 		t.Fatalf("expected degraded-array warning, got: %s", res.Message)
 	}
-	// A failed-wake event must be logged (not a clean "成功").
+	// The disk DID wake: log it as ok+warn (提示), never as a failed wake.
+	if !res.Warn {
+		t.Fatalf("degraded wake result must carry Warn: %+v", res)
+	}
 	evts := c.PowerEvents(0)
 	var wakeEvt *model.PowerEvent
 	for i := range evts {
@@ -564,8 +582,8 @@ func TestWakeRaidDegradedWarns(t *testing.T) {
 			break
 		}
 	}
-	if wakeEvt == nil || wakeEvt.OK {
-		t.Fatalf("degraded wake must be logged as failure: %+v", wakeEvt)
+	if wakeEvt == nil || !wakeEvt.OK || !wakeEvt.Warn {
+		t.Fatalf("degraded wake must be logged as ok+warn: %+v", wakeEvt)
 	}
 }
 
@@ -607,8 +625,8 @@ func TestWakeNoVolumeDiskNotFlagged(t *testing.T) {
 			break
 		}
 	}
-	if wakeEvt == nil || !wakeEvt.OK {
-		t.Fatalf("no-volume wake must be a clean success: %+v", wakeEvt)
+	if wakeEvt == nil || !wakeEvt.OK || wakeEvt.Warn || res.Warn {
+		t.Fatalf("no-volume wake must be a clean success without warn: evt=%+v res=%+v", wakeEvt, res)
 	}
 }
 

@@ -340,6 +340,7 @@ function httpErrorText(status: number): string {
 
 export interface PowerResult {
   ok: boolean;
+  warn?: boolean;
   message: string;
   disk?: Disk;
 }
@@ -392,7 +393,7 @@ export async function streamPower(
             if (j.errKind) err.errKind = j.errKind;
             throw err;
           }
-          final = { ok: true, message: j.message || "完成" };
+          final = { ok: true, message: j.message || "完成", warn: !!j.warn };
         } else if (j.step) {
           onStep(j.step, j.detail || "");
         }
@@ -431,6 +432,7 @@ export interface PowerEvent {
   model?: string;
   action: string; // sleep / offline / wake / remount
   ok: boolean;
+  warn?: boolean;
   detail?: string;
 }
 
@@ -669,3 +671,4 @@ export function attrDesc(id: number, vendor?: string): string {
   }
   return ATTR_DESC[id] || "";
 }
+

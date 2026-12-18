@@ -599,5 +599,9 @@ func (s *Server) handlePowerStream(w http.ResponseWriter, r *http.Request, opCtx
 		send(payload)
 		return
 	}
-	send(map[string]any{"done": true, "ok": true, "message": res.Message})
+	final := map[string]any{"done": true, "ok": true, "message": res.Message}
+	if res.Warn {
+		final["warn"] = true
+	}
+	send(final)
 }

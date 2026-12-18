@@ -174,8 +174,8 @@ func TestWakeWarnsWhenAnyOriginalVolumeMissing(t *testing.T) {
 			break
 		}
 	}
-	if wake == nil || wake.OK {
-		t.Fatalf("degraded wake logged as success: %+v", wake)
+	if wake == nil || !wake.OK || !wake.Warn || !res.Warn {
+		t.Fatalf("degraded wake must be ok+warn (提示), not a failure: evt=%+v res=%+v", wake, res)
 	}
 }
 
