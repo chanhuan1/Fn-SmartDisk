@@ -1,0 +1,7 @@
+{
+  "smartctl": {"version": [7, 4], "exit_status": 0},
+  "device": {"name": "/dev/sdb", "type": "sat", "protocol": "ATA"},
+  "model_name": "Samsung SSD 870 EVO 1TB",
+  "serial_number": "S5Y2NJ0R123456A",
+  "power_mode": "ACTIVE or IDLE"
+}

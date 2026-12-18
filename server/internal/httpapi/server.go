@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"smartdisk/internal/collector"
 	"smartdisk/internal/config"
@@ -91,69 +93,102 @@ func (s *Server) routes(staticFS http.FileSystem) {
 		s.mux.HandleFunc(px+"/api/power/log/clear", s.handleClearPowerLog)
 	}
 
-	var fs http.Handler
+	var assetFS http.FileSystem
 	if staticFS != nil {
-		fs = http.FileServer(staticFS)
+		assetFS = staticFS
 	} else {
-		fs = http.FileServer(http.Dir(s.cfg.WebRoot))
+		assetFS = http.Dir(s.cfg.WebRoot)
 	}
+	fs := http.FileServer(assetFS)
 
 	// SPA fallback for the root path (both prefixed and bare).
 	roots := []string{s.p("/")}
 	if s.prefix != "" {
 		roots = append(roots, "/")
 	}
+	cloneWithPath := func(r *http.Request, p string) *http.Request {
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = p
+		r2.URL.RawPath = ""
+		return r2
+	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Normalize: strip the gateway prefix (if present) so asset lookup is
-		// relative to the web root regardless of gateway behaviour.
-		rel := r.URL.Path
-		if s.prefix != "" && strings.HasPrefix(rel, s.prefix) {
-			rel = strings.TrimPrefix(rel, s.prefix)
-		}
+		// Normalize: strip the gateway prefix (case-insensitively) so asset
+		// lookup is relative to the web root regardless of gateway behaviour.
+		rel := s.stripPrefix(r.URL.Path)
 		if strings.HasPrefix(rel, "/api/") {
 			http.NotFound(w, r)
 			return
 		}
 		p := strings.TrimPrefix(rel, "/")
 		if p == "" {
-			r2 := new(http.Request)
-			*r2 = *r
-			r2.URL.Path = "/"
-			fs.ServeHTTP(w, r2)
+			fs.ServeHTTP(w, cloneWithPath(r, "/"))
 			return
 		}
-		if staticFS != nil {
-			if f, err := staticFS.Open("/" + p); err == nil {
-				_ = f.Close()
-				r3 := new(http.Request)
-				*r3 = *r
-				r3.URL.Path = rel
-				fs.ServeHTTP(w, r3)
-				return
-			}
-			r2 := new(http.Request)
-			*r2 = *r
-			r2.URL.Path = "/"
-			fs.ServeHTTP(w, r2)
+		if f, err := assetFS.Open("/" + p); err == nil {
+			_ = f.Close()
+			fs.ServeHTTP(w, cloneWithPath(r, rel))
 			return
 		}
-		r4 := new(http.Request)
-		*r4 = *r
-		r4.URL.Path = rel
-		fs.ServeHTTP(w, r4)
+		fs.ServeHTTP(w, cloneWithPath(r, "/"))
 	})
 	for _, rt := range roots {
 		s.mux.Handle(rt, handler)
 	}
 }
 
-// Handler returns the root handler with security headers applied.
+// stripPrefix cleans p and removes the configured gateway prefix (matching
+// case-insensitively on segment boundaries, since fnOS routes /app/SmartDisk
+// and /app/smartdisk to the same socket).
+func (s *Server) stripPrefix(p string) string {
+	clean := path.Clean("/" + p)
+	if s.prefix == "" {
+		return clean
+	}
+	if len(clean) >= len(s.prefix) && strings.EqualFold(clean[:len(s.prefix)], s.prefix) {
+		rest := clean[len(s.prefix):]
+		if rest == "" {
+			return "/"
+		}
+		if rest[0] == '/' {
+			return rest
+		}
+	}
+	return clean
+}
+
+// normalizePrefix rewrites requests whose gateway prefix differs only in case
+// (e.g. /app/smartdisk/api/disks -> /app/SmartDisk/api/disks) so ServeMux
+// routes them cleanly instead of falling through to the SPA root handler.
+func (s *Server) normalizePrefix(next http.Handler) http.Handler {
+	if s.prefix == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if len(p) >= len(s.prefix) && strings.EqualFold(p[:len(s.prefix)], s.prefix) {
+			rest := p[len(s.prefix):]
+			if (rest == "" || rest[0] == '/') && p[:len(s.prefix)] != s.prefix {
+				r2 := r.Clone(r.Context())
+				r2.URL.Path = s.prefix + rest
+				r2.URL.RawPath = ""
+				next.ServeHTTP(w, r2)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Handler returns the root handler with security headers, prefix normalization,
+// and (in gateway mode) admin header verification applied.
 func (s *Server) Handler() http.Handler {
-	h := http.Handler(s.secureHeaders(s.mux))
+	h := http.Handler(s.mux)
 	if s.cfg.GatewayEnabled() {
 		h = s.requireGatewayAdmin(h)
 	}
-	return h
+	h = s.normalizePrefix(h)
+	return s.secureHeaders(h)
 }
 
 // requireGatewayAdmin enforces the application's admin-only permission model.
@@ -161,10 +196,7 @@ func (s *Server) Handler() http.Handler {
 // trusted identity headers before forwarding to app.sock.
 func (s *Server) requireGatewayAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if s.prefix != "" {
-			p = strings.TrimPrefix(p, s.prefix)
-		}
+		p := s.stripPrefix(r.URL.Path)
 		if !strings.HasPrefix(p, "/api/") {
 			next.ServeHTTP(w, r)
 			return
@@ -189,10 +221,7 @@ func (s *Server) secureHeaders(next http.Handler) http.Handler {
 		if !s.cfg.GatewayEnabled() {
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 		}
-		p := r.URL.Path
-		if s.prefix != "" {
-			p = strings.TrimPrefix(p, s.prefix)
-		}
+		p := s.stripPrefix(r.URL.Path)
 		if strings.HasPrefix(p, "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}
@@ -298,7 +327,7 @@ func (s *Server) handleSetNote(w http.ResponseWriter, r *http.Request, id string
 			return
 		}
 	}
-	if len(body.Note) > 200 {
+	if utf8.RuneCountInString(body.Note) > 200 {
 		writeErr(w, http.StatusBadRequest, "备注过长（最多 200 字符）")
 		return
 	}
@@ -359,6 +388,7 @@ func (s *Server) writeOverview(w http.ResponseWriter, disks []model.Disk, err er
 	writeJSON(w, http.StatusOK, model.Overview{
 		Disks:     sums,
 		Count:     len(sums),
+		TotalUsed: model.DedupedTotalUsed(disks),
 		Generated: collectedAt(disks),
 		Mock:      s.mock,
 	})
@@ -400,10 +430,7 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDiskByID(w http.ResponseWriter, r *http.Request) {
-	rest := r.URL.Path
-	if s.prefix != "" {
-		rest = strings.TrimPrefix(rest, s.prefix)
-	}
+	rest := s.stripPrefix(r.URL.Path)
 	rest = strings.TrimPrefix(rest, "/api/disks/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	if len(parts) == 0 || parts[0] == "" || !idRe.MatchString(parts[0]) {
@@ -471,12 +498,15 @@ func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request, id, a
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	// Detach mutating disk power transitions from the client HTTP context so a
+	// closed tab or suspended mobile WebView cannot abort umount/spindown/sysfs
+	// halfway through a state transition.
+	opCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	// SSE streaming mode: client asked for live step output.
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
-		s.handlePowerStream(w, r, ctx, id, action, body.ConfirmRaid, body.ConfirmBusyIO)
+		s.handlePowerStream(w, r, opCtx, id, action, body.ConfirmRaid, body.ConfirmBusyIO)
 		return
 	}
 
@@ -484,11 +514,11 @@ func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request, id, a
 	var err error
 	switch action {
 	case "sleep":
-		res, err = s.src.SleepDisk(ctx, id)
+		res, err = s.src.SleepDisk(opCtx, id)
 	case "offline":
-		res, err = s.src.OfflineDisk(ctx, id, body.ConfirmRaid, body.ConfirmBusyIO)
+		res, err = s.src.OfflineDisk(opCtx, id, body.ConfirmRaid, body.ConfirmBusyIO)
 	case "wake":
-		res, err = s.src.WakeDisk(ctx, id)
+		res, err = s.src.WakeDisk(opCtx, id)
 	default:
 		writeErr(w, http.StatusNotFound, "unknown action "+action)
 		return
@@ -506,7 +536,11 @@ func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request, id, a
 			errors.Is(err, collector.ErrNotOffline):
 			code = http.StatusBadRequest
 		}
-		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		payload := map[string]any{"ok": false, "error": err.Error()}
+		if kind := collector.ErrKind(err); kind != "" {
+			payload["errKind"] = kind
+		}
+		writeJSON(w, code, payload)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -514,8 +548,12 @@ func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request, id, a
 
 // handlePowerStream runs an offline/wake op and streams each step as an SSE
 // event: `data: {"step":..,"detail":..}` lines, then a final
-// `data: {"done":true,"ok":..,"message":..}`.
-func (s *Server) handlePowerStream(w http.ResponseWriter, r *http.Request, ctx context.Context, id, action string, confirmRaid, confirmBusyIO bool) {
+// `data: {"done":true,"ok":..,"message":..,"errKind":..}`.
+func (s *Server) handlePowerStream(w http.ResponseWriter, r *http.Request, opCtx context.Context, id, action string, confirmRaid, confirmBusyIO bool) {
+	if action != "offline" && action != "wake" {
+		writeErr(w, http.StatusBadRequest, "该操作不支持实时输出")
+		return
+	}
 	fl, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
@@ -529,6 +567,9 @@ func (s *Server) handlePowerStream(w http.ResponseWriter, r *http.Request, ctx c
 	w.WriteHeader(http.StatusOK)
 
 	send := func(v any) {
+		if r.Context().Err() != nil {
+			return
+		}
 		b, err := json.Marshal(v)
 		if err != nil {
 			return
@@ -546,15 +587,16 @@ func (s *Server) handlePowerStream(w http.ResponseWriter, r *http.Request, ctx c
 	var err error
 	switch action {
 	case "offline":
-		res, err = s.src.OfflineDiskStream(ctx, id, confirmRaid, confirmBusyIO, steps)
+		res, err = s.src.OfflineDiskStream(opCtx, id, confirmRaid, confirmBusyIO, steps)
 	case "wake":
-		res, err = s.src.WakeDiskStream(ctx, id, steps)
-	default:
-		send(map[string]any{"done": true, "ok": false, "error": "该操作不支持实时输出"})
-		return
+		res, err = s.src.WakeDiskStream(opCtx, id, steps)
 	}
 	if err != nil {
-		send(map[string]any{"done": true, "ok": false, "error": err.Error()})
+		payload := map[string]any{"done": true, "ok": false, "error": err.Error()}
+		if kind := collector.ErrKind(err); kind != "" {
+			payload["errKind"] = kind
+		}
+		send(payload)
 		return
 	}
 	send(map[string]any{"done": true, "ok": true, "message": res.Message})

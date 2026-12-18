@@ -2,6 +2,7 @@ package smart
 
 import (
 	"fmt"
+	"strings"
 
 	"smartdisk/internal/model"
 )
@@ -41,9 +42,37 @@ func Grade(d *model.Disk) {
 		}
 		return
 	}
-	if d.SmartSupported && !d.SmartOK {
+	if d.SmartSupported && !d.SmartEnabled && len(d.Attrs) == 0 && d.NVMe == nil {
+		d.Health = model.GradeUnknown
+		d.HealthNotes = []string{"SMART 功能未启用，无法评估健康状态"}
+		return
+	}
+	if (d.SmartSupported && d.SmartEnabled || d.NVMe != nil) && !d.SmartOK {
 		score += 100
 		notes = append(notes, "SMART 整体自检未通过（FAILING）")
+	} else if d.SmartSupported && !d.SmartEnabled && d.NVMe == nil {
+		notes = append(notes, "SMART 功能未启用，健康检测信息可能不完整")
+	}
+
+	// Flag any ATA attribute whose SMART threshold was breached (now or past).
+	for i := range d.Attrs {
+		wf := strings.TrimSpace(d.Attrs[i].WhenFailed)
+		if wf == "" || wf == "-" {
+			continue
+		}
+		d.Attrs[i].Critical = true
+		label := d.Attrs[i].Cn
+		if label == "" {
+			label = d.Attrs[i].Name
+		}
+		upper := strings.ToUpper(wf)
+		if upper == "NOW" || strings.Contains(upper, "FAILING_NOW") {
+			score += 100
+			notes = append(notes, fmt.Sprintf("SMART 属性 #%d（%s）当前已低于阈值（%s）", d.Attrs[i].ID, label, wf))
+		} else {
+			score += 20
+			notes = append(notes, fmt.Sprintf("SMART 属性 #%d（%s）历史上曾低于阈值（%s）", d.Attrs[i].ID, label, wf))
+		}
 	}
 
 	if a := attrByID(5); a != nil && a.RawValue > 0 {
@@ -95,12 +124,36 @@ func Grade(d *model.Disk) {
 		}
 	}
 
+	if nv := d.NVMe; nv != nil {
+		if nv.CriticalWarning != 0 {
+			score += 100
+			notes = append(notes, fmt.Sprintf("NVMe 严重警告位非零（0x%x）", nv.CriticalWarning))
+		}
+		if nv.MediaErrors > 0 {
+			score += 80
+			notes = append(notes, fmt.Sprintf("NVMe 介质与数据完整性错误 %d 次", nv.MediaErrors))
+		}
+		if nv.AvailableSpareThresh > 0 && nv.AvailableSpare <= nv.AvailableSpareThresh {
+			score += 80
+			notes = append(notes, fmt.Sprintf("NVMe 可用备用空间 %d%% 已低于或等于阈值 %d%%", nv.AvailableSpare, nv.AvailableSpareThresh))
+		}
+		if nv.CriticalTempTime > 0 {
+			score += 40
+			notes = append(notes, fmt.Sprintf("NVMe 累计处于临界过温状态 %d 分钟", nv.CriticalTempTime))
+		}
+	}
+
 	if d.Type == model.TypeNVMe && d.UnsafeShutdowns > 0 && d.PowerCycles > 0 {
 		ratio := float64(d.UnsafeShutdowns) / float64(d.PowerCycles)
 		if ratio > 0.3 && d.UnsafeShutdowns > 10 {
 			score += 10
 			notes = append(notes, fmt.Sprintf("异常断电 %d 次（占通电周期 %.0f%%）", d.UnsafeShutdowns, ratio*100))
 		}
+	}
+
+	if d.Type == model.TypeHDD && d.LoadCycleCount > 300000 {
+		score += 10
+		notes = append(notes, fmt.Sprintf("磁头加载/卸载次数偏高（%d 次），注意磁头磨损", d.LoadCycleCount))
 	}
 
 	// btrfs pool errors: checksum/corruption errors are the most serious

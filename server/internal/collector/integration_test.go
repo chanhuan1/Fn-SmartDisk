@@ -257,13 +257,13 @@ func TestColdListChecksPowerBeforeSMARTAndDefersStandby(t *testing.T) {
 	calls := recorder.callsCopy()
 	probe, full := -1, -1
 	for i, call := range calls {
-		if strings.Contains(call, "smartctl -n standby -d sat /dev/sda") && probe < 0 {
+		if strings.Contains(call, "smartctl -n standby -i -j -d sat /dev/sda") && probe < 0 {
 			probe = i
 		}
-		if strings.Contains(call, "smartctl -a -j -d sat /dev/sda") && full < 0 {
+		if (strings.Contains(call, "smartctl -x -j -d sat /dev/sda") || strings.Contains(call, "smartctl -a -j -d sat /dev/sda")) && full < 0 {
 			full = i
 		}
-		if strings.Contains(call, "smartctl -a -j") && strings.Contains(call, "/dev/sdc") {
+		if (strings.Contains(call, "smartctl -x -j") || strings.Contains(call, "smartctl -a -j")) && strings.Contains(call, "/dev/sdc") {
 			t.Fatalf("cold scan issued full SMART read to standby sdc: %q", call)
 		}
 	}
@@ -295,12 +295,30 @@ func TestRefreshDefersStandbyDisks(t *testing.T) {
 		t.Fatalf("refresh must keep standby sdc deferred: %+v", sdc)
 	}
 	for _, call := range recorder.callsCopy() {
-		if strings.Contains(call, "smartctl -a -j") && strings.Contains(call, "/dev/sdc") {
+		if (strings.Contains(call, "smartctl -x -j") || strings.Contains(call, "smartctl -a -j")) && strings.Contains(call, "/dev/sdc") {
 			t.Fatalf("refresh issued full SMART read to standby sdc: %q", call)
 		}
 	}
-	if !strings.Contains(strings.Join(recorder.callsCopy(), "\n"), "smartctl -n standby") {
+	if !strings.Contains(strings.Join(recorder.callsCopy(), "\n"), "smartctl -n standby -i -j") {
 		t.Fatal("refresh did not run the wake-free standby probe")
+	}
+}
+
+func TestScanReadsStandbyDisksExplicitly(t *testing.T) {
+	dir := findMockDir(t)
+	c := New(config.Config{MockDir: dir, LsblkPath: "lsblk", LsusbPath: "lsusb", SmartctlPath: "smartctl", DataDir: t.TempDir()})
+	disks, err := c.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	var sdc *model.Disk
+	for i := range disks {
+		if disks[i].ID == "sdc" {
+			sdc = &disks[i]
+		}
+	}
+	if sdc == nil || sdc.SmartDeferred || !sdc.SmartAvail {
+		t.Fatalf("explicit Scan must perform full SMART read on standby sdc: %+v", sdc)
 	}
 }
 
@@ -320,7 +338,7 @@ func TestColdListDefersRotationalDiskWhenPowerStateIsUnknown(t *testing.T) {
 		t.Fatalf("unknown rotational power state should defer SMART: %+v", disks)
 	}
 	for _, call := range r.callsCopy() {
-		if strings.Contains(call, "smartctl -a -j") {
+		if strings.Contains(call, "smartctl -x -j") || strings.Contains(call, "smartctl -a -j") {
 			t.Fatalf("unknown-power disk was read without confirmation: %q", call)
 		}
 	}
@@ -341,7 +359,7 @@ func TestTopologyUsesCachedDiskData(t *testing.T) {
 		t.Fatalf("Topology: %v", err)
 	}
 	for _, call := range recorder.callsCopy() {
-		if strings.Contains(call, "smartctl -a -j") {
+		if strings.Contains(call, "smartctl -x -j") || strings.Contains(call, "smartctl -a -j") {
 			t.Fatalf("Topology performed a new SMART read: %q", call)
 		}
 	}
@@ -380,7 +398,7 @@ type limitedRunner struct {
 func (r *limitedRunner) Run(ctx context.Context, argv ...string) (string, string, error) {
 	fullRead := false
 	for _, arg := range argv {
-		if arg == "-a" {
+		if arg == "-x" || arg == "-a" {
 			fullRead = true
 			break
 		}
@@ -420,7 +438,7 @@ type blockingRunner struct {
 
 func (r *blockingRunner) Run(ctx context.Context, argv ...string) (string, string, error) {
 	joined := strings.Join(argv, " ")
-	if strings.Contains(joined, "smartctl -a -j -d sat /dev/sda") {
+	if strings.Contains(joined, "smartctl -x -j -d sat /dev/sda") || strings.Contains(joined, "smartctl -a -j -d sat /dev/sda") {
 		r.once.Do(func() {
 			close(r.started)
 			select {

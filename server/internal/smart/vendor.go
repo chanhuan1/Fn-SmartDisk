@@ -107,11 +107,11 @@ var brandCtrl = []struct {
 	{"FANXIANG", VendorPhison},
 	{"S100PRO", VendorPhison},
 	{"S100 PRO", VendorPhison},
-	{"S100", VendorPhison},
 }
 
 var smiModelRe = regexp.MustCompile(`SM(22\d\d|22\d|2246|816|2258|2259)`)
 var crucialModelRe = regexp.MustCompile(`^\s*CT\d`)
+var fanxiangS100Re = regexp.MustCompile(`(^|[\s_-])S100($|[\s_-])`)
 
 // vendorOf identifies the SSD controller vendor from the model string.
 func vendorOf(model string) VendorKind {
@@ -128,6 +128,9 @@ func vendorOf(model string) VendorKind {
 	}
 	if crucialModelRe.MatchString(m) {
 		return VendorMicron
+	}
+	if fanxiangS100Re.MatchString(m) {
+		return VendorPhison
 	}
 	if smiModelRe.MatchString(m) {
 		return VendorSMI
@@ -247,40 +250,40 @@ func atoi(s string) int {
 // vendor-specific sources. Returns (lifeRemainPct, source, ok).
 // Priority: attr231 (Phison/Intel/generic) -> SMI attr169 -> Samsung TBW.
 func deriveVendorLife(d *model.Disk, vendor VendorKind, attrs []model.SmartAttr, logicalSector int64) (int, string, bool) {
-	attrVal := func(id int) (int64, bool) {
+	attrByID := func(id int) (model.SmartAttr, bool) {
 		for _, a := range attrs {
 			if a.ID == id {
-				return a.RawValue, true
+				return a, true
 			}
 		}
-		return 0, false
-	}
-	attrName := func(id int) string {
-		for _, a := range attrs {
-			if a.ID == id {
-				return strings.ToLower(a.Name)
-			}
-		}
-		return ""
+		return model.SmartAttr{}, false
 	}
 
 	// 1. attr231 (SSD life left) — only trust it when the attribute is actually
 	// a life attribute. Some Phison-based SSDs (e.g. Fanxiang S100Pro) expose
 	// attr231 as an unknown/non-life attribute reading 0, which must NOT be
-	// misread as "0% life remaining".
-	if v, ok := attrVal(231); ok && v >= 0 && v <= 100 && isLifeAttrName(attrName(231)) {
-		return int(v), "attr231 厂商归一化", true
+	// misread as "0% life remaining". Prefer normalized Value (1..100).
+	if a, ok := attrByID(231); ok && isLifeAttrName(strings.ToLower(a.Name)) {
+		if rem, ok := normalizedLifeRemain(a); ok {
+			return rem, "attr231 厂商归一化", true
+		}
 	}
 	// 2. SMI attr169 (remaining life).
 	if vendor == VendorSMI {
-		if v, ok := attrVal(169); ok && v >= 0 && v <= 100 {
-			return int(v), "attr169 慧荣剩余寿命", true
+		if a, ok := attrByID(169); ok {
+			if a.RawValue >= 0 && a.RawValue <= 100 && (a.RawValue > 0 || a.Value == 0) {
+				return int(a.RawValue), "attr169 慧荣剩余寿命", true
+			}
+			if rem, ok := normalizedLifeRemain(a); ok {
+				return rem, "attr169 慧荣剩余寿命", true
+			}
 		}
 	}
 	// 3. Samsung SATA: estimate from attr241 (LBA written) vs official TBW.
 	if vendor == VendorSamsung {
 		if series, tbwGB := samsungTBWFor(d.Model); series != "" && tbwGB > 0 {
-			if lbas, ok := attrVal(241); ok && lbas >= 0 {
+			if a, ok := attrByID(241); ok && a.RawValue >= 0 {
+				lbas := a.RawValue
 				sec := logicalSector
 				if sec <= 0 {
 					sec = 512

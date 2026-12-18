@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -196,7 +197,7 @@ func (c *Collector) offline(ctx context.Context, id string, octx offlineCtx) (*P
 		}
 	}
 
-	mounts := mountPointsOf(d)
+	mounts := sortMountsDeepestFirst(mountPointsOf(d))
 	for _, mp := range mounts {
 		if err := validateMountPoint(mp); err != nil {
 			c.logPower(d, "offline", false, "拒绝非法挂载点: "+mp)
@@ -213,7 +214,7 @@ func (c *Collector) offline(ctx context.Context, id string, octx offlineCtx) (*P
 	if rec == nil {
 		return nil, errors.New("无法读取下线恢复记录")
 	}
-	recCopy := *rec
+	recCopy := cloneRecord(rec)
 	if err := c.hibernate.beginOffline(stableKey(d)); err != nil {
 		c.logPower(d, "offline", false, "下线状态持久化失败: "+err.Error())
 		return nil, fmt.Errorf("下线状态持久化失败: %w", err)
@@ -255,9 +256,23 @@ func (c *Collector) offline(ctx context.Context, id string, octx offlineCtx) (*P
 		}
 	}
 
-	// 3. spin the drive down before cutting it off.
+	// 3. spin the drive down before cutting it off. Do not isolate a still-
+	// spinning disk when hdparm fails: roll back mounts and surface the error.
 	steps.emit("spindown", "停转硬盘 (hdparm -y)")
-	_, _, _ = c.run.Run(ctx, c.cfg.HdparmPath, "-y", d.Name)
+	if out, stderr, err := c.run.Run(ctx, c.cfg.HdparmPath, "-y", d.Name); err != nil {
+		rollbackErrs := c.rollbackOfflineMounts(&recCopy, mounts, steps)
+		cancelErr := c.hibernate.cancelOffline(stableKey(d))
+		detail := strings.TrimSpace(strings.TrimSpace(out) + " " + strings.TrimSpace(stderr))
+		e := fmt.Errorf("hdparm 停转失败: %v (%s)", err, detail)
+		if len(rollbackErrs) > 0 {
+			e = fmt.Errorf("%w；回滚失败: %s", e, strings.Join(rollbackErrs, "; "))
+		}
+		if cancelErr != nil {
+			e = fmt.Errorf("%w；清理下线状态失败: %v", e, cancelErr)
+		}
+		c.logPower(d, "offline", false, e.Error())
+		return nil, e
+	}
 
 	// 4. kernel-level isolation.
 	steps.emit("offline", "内核标记 device offline")
@@ -372,7 +387,8 @@ func (c *Collector) wake(ctx context.Context, id string, steps stepEmitter) (*Po
 	// Keep the record flagged offline when some mounts could not be restored,
 	// so the UI still offers Wake (and the operator can see it is degraded)
 	// instead of the disk silently dropping off the panel.
-	if len(remountErrs) == 0 {
+	keepOffline := len(remountErrs) > 0
+	if !keepOffline {
 		if err := c.hibernate.markOffline(stableKeyRec(rec), false); err != nil {
 			return nil, fmt.Errorf("磁盘已上线，但清理下线状态失败: %w", err)
 		}
@@ -380,10 +396,10 @@ func (c *Collector) wake(ctx context.Context, id string, steps stepEmitter) (*Po
 
 	// Refresh ONLY the woken disk's cache entry. A full Refresh would run
 	// smartctl -a on EVERY disk and spin up any that are currently asleep —
-	// waking the very drives this feature is meant to keep dormant. We
-	// re-read just this disk (lsblk basics + SMART), leaving other disks'
-	// cached state untouched.
-	d, rerr := c.refreshSingleDiskLocked(ctx, devID)
+	// waking the very drives this feature is meant to keep dormant. When
+	// remount failed (keepOffline=true), preserve the offline recovery record
+	// and Hibernated/CanWake flags so retrying Wake still has the saved UUIDs.
+	d, rerr := c.refreshSingleDiskLocked(ctx, devID, keepOffline, rec)
 	if rerr != nil {
 		return nil, fmt.Errorf("磁盘已唤醒，但刷新该盘数据失败: %w", rerr)
 	}
@@ -445,6 +461,26 @@ func missingVolumePaths(expected, current []string) []string {
 	return missing
 }
 
+// missingAutoMountPaths returns non-Noauto mount points from rec that are
+// absent from current. Used to distinguish a rebooted drive (mounts restored)
+// from a drive whose Wake remount failed and still needs retry.
+func missingAutoMountPaths(rec *HibernateRecord, current []string) []string {
+	have := map[string]bool{}
+	for _, mp := range current {
+		have[mp] = true
+	}
+	var missing []string
+	for _, m := range rec.Mounts {
+		if m.Noauto || m.UUID == "" || m.MountPoint == "" {
+			continue
+		}
+		if !have[m.MountPoint] {
+			missing = append(missing, m.MountPoint)
+		}
+	}
+	return missing
+}
+
 func (c *Collector) restoreMountRefs(ctx context.Context, rec *HibernateRecord, only []string, includeNoauto bool, steps stepEmitter) []string {
 	_, errs := c.restoreMountRefsSplit(ctx, rec, only, includeNoauto, steps)
 	return errs
@@ -463,7 +499,13 @@ func (c *Collector) restoreMountRefsSplit(ctx context.Context, rec *HibernateRec
 	}
 	var remounted []string
 	var errs []string
-	for _, m := range rec.Mounts {
+	// Restore shallowest mount points first so parent directories exist before
+	// nested child mounts are attached.
+	ordered := append([]MountRef(nil), rec.Mounts...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return mountDepth(ordered[i].MountPoint) < mountDepth(ordered[j].MountPoint)
+	})
+	for _, m := range ordered {
 		if (m.Noauto && !includeNoauto) || m.UUID == "" || m.MountPoint == "" {
 			continue
 		}
@@ -572,7 +614,7 @@ func (c *Collector) liveDiskLocked(ctx context.Context, id string) (*model.Disk,
 	if !powerIDRe.MatchString(id) {
 		return nil, fmt.Errorf("非法磁盘标识 %q", id)
 	}
-	d, err := c.refreshSingleDiskLocked(ctx, id)
+	d, err := c.refreshSingleDiskLocked(ctx, id, false, nil)
 	return validateLiveDisk(id, d, err)
 }
 
@@ -592,10 +634,10 @@ func validateLiveDisk(id string, d *model.Disk, err error) (*model.Disk, error) 
 func (c *Collector) refreshSingleDisk(ctx context.Context, id string) (*model.Disk, error) {
 	c.scanMu.Lock()
 	defer c.scanMu.Unlock()
-	return c.refreshSingleDiskLocked(ctx, id)
+	return c.refreshSingleDiskLocked(ctx, id, false, nil)
 }
 
-func (c *Collector) refreshSingleDiskLocked(ctx context.Context, id string) (*model.Disk, error) {
+func (c *Collector) refreshSingleDiskLocked(ctx context.Context, id string, preserveOffline bool, offlineRec *HibernateRecord) (*model.Disk, error) {
 	c.mu.RLock()
 	startPowerRevision := c.powerRevision
 	c.mu.RUnlock()
@@ -614,8 +656,36 @@ func (c *Collector) refreshSingleDiskLocked(ctx context.Context, id string) (*mo
 	if node == nil {
 		return nil, ErrDiskMissing
 	}
-	lsusb := c.loadLsusb(ctx)
 	d := c.baseDisk(*node)
+	kernelOffline := c.sysfsOffline(ctx, id)
+	if kernelOffline {
+		// Device is currently kernel-offline: do not run SMART or overwrite
+		// saved recovery mounts in hibernate.json.
+		d.CollectedAt = time.Now().Unix()
+		rec := offlineRec
+		if rec == nil {
+			rec = c.hibernate.getByDisk(&d)
+		}
+		if rec != nil {
+			d.UserNote = rec.Note
+			d.OfflineAt = rec.OfflineAt
+			if len(d.VolumePaths) == 0 && len(rec.VolumePaths) > 0 {
+				d.VolumePaths = append([]string(nil), rec.VolumePaths...)
+			}
+			if d.Role == "" && rec.Role != "" {
+				d.Role = rec.Role
+				d.Roles = append([]string(nil), rec.Roles...)
+			}
+		}
+		d.PowerState = "offline"
+		d.Hibernated = true
+		d.SmartDeferred = false
+		computePowerCaps(&d)
+		c.patchCachedDiskLocked(&d, startPowerRevision)
+		return &d, nil
+	}
+
+	lsusb := c.loadLsusb(ctx)
 	c.fillSmart(ctx, &d, lsusb)
 	d.CollectedAt = time.Now().Unix()
 	// topology + btrfs for this disk only.
@@ -627,45 +697,59 @@ func (c *Collector) refreshSingleDiskLocked(ctx context.Context, id string) (*mo
 	// Re-attach the persisted user note; the fresh Disk starts empty and the
 	// note must survive per-disk refreshes and wake flows.
 	d.UserNote = c.hibernate.noteFor(&d)
-	// Fresh, online disk: clear any hibernate flag and refresh recovery data.
-	d.Hibernated = false
-	d.OfflineAt = 0
-	computePowerCaps(&d)
-	if err := c.hibernate.upsertFromDisk(&d); err != nil {
-		return nil, fmt.Errorf("persist recovery data for %s: %w", d.ID, err)
+	if preserveOffline {
+		// Remount failed during Wake: keep Hibernated/CanWake enabled in memory
+		// and DO NOT overwrite hibernate.json with the unmounted volume list.
+		d.Hibernated = true
+		if offlineRec != nil {
+			d.OfflineAt = offlineRec.OfflineAt
+		}
+		computePowerCaps(&d)
+	} else {
+		// Fresh, online disk: clear any hibernate flag and refresh recovery data.
+		d.Hibernated = false
+		d.OfflineAt = 0
+		computePowerCaps(&d)
+		if err := c.hibernate.upsertFromDisk(&d); err != nil {
+			return nil, fmt.Errorf("persist recovery data for %s: %w", d.ID, err)
+		}
 	}
 
-	// Patch into the cache (replace by stable identity, else append).
+	c.patchCachedDiskLocked(&d, startPowerRevision)
+	return &d, nil
+}
+
+func (c *Collector) patchCachedDiskLocked(d *model.Disk, startPowerRevision uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.powerStateRevision[d.ID] > startPowerRevision {
 		for i := range c.cached {
 			if c.cached[i].ID == d.ID {
-				copyPowerState(&d, &c.cached[i])
+				copyPowerState(d, &c.cached[i])
 				break
 			}
 		}
 	}
-	if c.hasCached {
-		updated := cloneDisks(c.cached)
-		for i := range c.cached {
-			if c.cached[i].ID == d.ID || stableKey(&c.cached[i]) == stableKey(&d) {
-				updated[i] = d
-				c.cached = updated
-				c.cachedAt = time.Now()
-				if data, err := c.buildOverviewJSON(c.cached); err == nil {
-					c.overview = overviewCache(data)
-				}
-				return &d, nil
+	if !c.hasCached {
+		return
+	}
+	updated := cloneDisks(c.cached)
+	for i := range c.cached {
+		if c.cached[i].ID == d.ID || stableKey(&c.cached[i]) == stableKey(d) {
+			updated[i] = *d
+			c.cached = updated
+			c.cachedAt = time.Now()
+			if data, err := c.buildOverviewJSON(c.cached); err == nil {
+				c.overview = overviewCache(data)
 			}
-		}
-		c.cached = append(updated, d)
-		c.cachedAt = time.Now()
-		if data, err := c.buildOverviewJSON(c.cached); err == nil {
-			c.overview = overviewCache(data)
+			return
 		}
 	}
-	return &d, nil
+	c.cached = append(updated, *d)
+	c.cachedAt = time.Now()
+	if data, err := c.buildOverviewJSON(c.cached); err == nil {
+		c.overview = overviewCache(data)
+	}
 }
 
 // RefreshDisk re-collects a single disk by id and patches the cache, without
@@ -765,10 +849,38 @@ func isMounted(ctx context.Context, run Runner, mp string) bool {
 	return err == nil && strings.TrimSpace(out) != ""
 }
 
+func mountDepth(mp string) int {
+	trimmed := strings.Trim(mp, "/")
+	if trimmed == "" {
+		return 0
+	}
+	return strings.Count(trimmed, "/") + 1
+}
+
+// sortMountsDeepestFirst orders nested mount points children-before-parents so
+// umount detaches submounts first.
+func sortMountsDeepestFirst(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool {
+		di, dj := mountDepth(out[i]), mountDepth(out[j])
+		if di != dj {
+			return di > dj
+		}
+		return len(out[i]) > len(out[j])
+	})
+	return out
+}
+
 // diskIOSectors returns the total sectors read+written for a disk from
-// /proc/diskstats (fields 6 and 10, 1-indexed, after the device name).
-// Returns -1 when the disk is not found.
+// /proc/diskstats (0-indexed fields 5 and 9). Returns -1 when not found.
 func diskIOSectors(stats, id string) int64 {
+	sectors, _ := diskIOStat(stats, id)
+	return sectors
+}
+
+// diskIOStat parses total sectors read+written and in-flight I/Os (field 11)
+// for id from /proc/diskstats. Returns (-1, 0) when not found.
+func diskIOStat(stats, id string) (int64, int64) {
 	for _, line := range strings.Split(stats, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 10 || f[2] != id {
@@ -777,11 +889,17 @@ func diskIOSectors(stats, id string) int64 {
 		read, err1 := strconv.ParseInt(f[5], 10, 64)
 		written, err2 := strconv.ParseInt(f[9], 10, 64)
 		if err1 != nil || err2 != nil {
-			return -1
+			return -1, 0
 		}
-		return read + written
+		var inFlight int64
+		if len(f) >= 12 {
+			if v, err := strconv.ParseInt(f[11], 10, 64); err == nil && v > 0 {
+				inFlight = v
+			}
+		}
+		return read + written, inFlight
 	}
-	return -1
+	return -1, 0
 }
 
 // ioProbeInterval is how long we wait between the two diskstats samples. A
@@ -789,30 +907,36 @@ func diskIOSectors(stats, id string) int64 {
 var ioProbeInterval = 300 * time.Millisecond
 
 // diskIOActive reports whether the disk shows any read/write sector progress
-// between two quick samples of /proc/diskstats (i.e. it is mid-IO right now).
+// or in-flight I/Os between two quick samples of /proc/diskstats.
 // When the diskstats are unreadable it errs on the safe side and reports
 // false (don't block offline on a failed probe).
 func (c *Collector) diskIOActive(ctx context.Context, id string) (bool, string) {
-	read := func() (int64, bool) {
+	read := func() (int64, int64, bool) {
 		out, _, err := c.run.Run(ctx, "cat", "/proc/diskstats")
 		if err != nil {
-			return -1, false
+			return -1, 0, false
 		}
-		v := diskIOSectors(out, id)
-		return v, v >= 0
+		sectors, inFlight := diskIOStat(out, id)
+		return sectors, inFlight, sectors >= 0
 	}
-	a, ok := read()
+	a, inFlightA, ok := read()
 	if !ok {
 		return false, ""
+	}
+	if inFlightA > 0 {
+		return true, fmt.Sprintf("检测到 %d 个在途 IO 请求尚未完成", inFlightA)
 	}
 	select {
 	case <-ctx.Done():
 		return false, ""
 	case <-time.After(ioProbeInterval):
 	}
-	b, ok := read()
+	b, inFlightB, ok := read()
 	if !ok {
 		return false, ""
+	}
+	if inFlightB > 0 {
+		return true, fmt.Sprintf("检测到 %d 个在途 IO 请求尚未完成", inFlightB)
 	}
 	if b > a {
 		return true, fmt.Sprintf("IO 计数 %d → %d 正在增长", a, b)

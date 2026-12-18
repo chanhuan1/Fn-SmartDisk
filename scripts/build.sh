@@ -27,25 +27,28 @@ if [ "$LOCK_VERSION" != "$VERSION" ]; then
   exit 1
 fi
 
-echo "==> [1/6] Check frontend types"
+echo "==> [1/7] Check frontend types"
 (cd "$WEB" && npm run typecheck)
 
-echo "==> [2/6] Build frontend"
+echo "==> [2/7] Build frontend"
 (cd "$WEB" && npm run build)
 
-echo "==> [3/6] Cross-compile Go backend (linux/amd64, static)"
+echo "==> [3/7] Run Go vet and unit tests"
+(cd "$SERVER" && "$GO" vet ./... && "$GO" test -race ./...)
+
+echo "==> [4/7] Cross-compile Go backend (linux/amd64, static)"
 mkdir -p "$APP/app/server"
 (cd "$SERVER" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO" build \
-  -trimpath -ldflags="-s -w -extldflags=-static -X main.Version=$VERSION" \
+  -trimpath -ldflags="-s -w -X main.Version=$VERSION" \
   -o "$APP/app/server/smartdisk" .)
 
-echo "==> [4/6] Replace staged web assets"
+echo "==> [5/7] Replace staged web assets"
 # The binary embeds the frontend; keep the inspectable www copy identical.
 rm -rf "$APP/app/www"
 mkdir -p "$APP/app/www"
 cp -R "$SERVER/web/dist/." "$APP/app/www/"
 
-echo "==> [5/6] Stage bundled smartctl/nvme (linux x86_64)"
+echo "==> [6/7] Stage bundled smartctl/nvme (linux x86_64) & permissions"
 # Replace only these optional tools; preserve the smartdisk-cli wrapper.
 mkdir -p "$APP/app/bin"
 for tool in smartctl nvme; do
@@ -54,8 +57,9 @@ for tool in smartctl nvme; do
     install -m 0755 "$ROOT/tools/bin/$tool" "$APP/app/bin/$tool"
   fi
 done
+chmod +x "$APP/app/bin/smartdisk-cli" "$APP/app/ui/index.cgi" "$APP/app/server/smartdisk" 2>/dev/null || true
 
-echo "==> [6/6] Package .fpk"
+echo "==> [7/7] Package .fpk"
 (cd "$APP" && find . -name .DS_Store -type f -delete)
 (cd "$APP" && fnpack build)
 

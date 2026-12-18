@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 // scriptRunner answers commands by exact argv match and records the call
 // sequence so tests can assert ordering (sync -> umount -> hdparm -> sysfs).
 type scriptRunner struct {
+	mu    sync.Mutex
 	calls []string
 	// resp maps a command prefix (joined argv) to stdout; missing -> error.
 	resp map[string]string
@@ -25,6 +27,8 @@ type scriptRunner struct {
 
 func (s *scriptRunner) Run(_ context.Context, argv ...string) (string, string, error) {
 	key := strings.Join(argv, " ")
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.calls = append(s.calls, key)
 	// longest-prefix match so fixtures can key on "smartctl -a -j" etc.
 	best := ""
@@ -659,7 +663,7 @@ func TestWakeDoesNotDisturbOtherDisks(t *testing.T) {
 	countSmart := func(dev string) int {
 		n := 0
 		for _, call := range r.calls {
-			if strings.Contains(call, "smartctl -a -j") && strings.Contains(call, dev) {
+			if (strings.Contains(call, "smartctl -x -j") || strings.Contains(call, "smartctl -a -j")) && strings.Contains(call, dev) {
 				n++
 			}
 		}

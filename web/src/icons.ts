@@ -107,3 +107,18 @@ export const IconSearch = (size = 14): VNode =>
 // Info (tooltip hint).
 export const IconInfo = (size = 13): VNode =>
   svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>', size);
+
+// Copy to clipboard.
+export const IconCopy = (size = 13): VNode =>
+  svg(
+    '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    size,
+  );
+
+// Close / clear input.
+export const IconClose = (size = 13): VNode =>
+  svg('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>', size);
+
+// Chevron down (collapsible sections).
+export const IconChevron = (size = 14): VNode =>
+  svg('<path d="m6 9 6 6 6-6"/>', size);

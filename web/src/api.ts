@@ -233,9 +233,28 @@ export interface Summary {
 export interface Overview {
   disks: Summary[];
   count: number;
+  totalUsed?: number;
   generated: number;
   mock: boolean;
   error?: string;
+}
+
+// Sort disks consistently by volume number (/vol1, /vol2, ...), then device id.
+export function sortDisks(list: Summary[]): Summary[] {
+  const volKey = (d: Summary): number => {
+    let best = Number.MAX_SAFE_INTEGER;
+    for (const v of d.volumePaths ?? []) {
+      const m = v.match(/\/vol(\d+)/);
+      if (m) best = Math.min(best, parseInt(m[1], 10));
+    }
+    return best;
+  };
+  return list.slice().sort((a, b) => {
+    const ka = volKey(a);
+    const kb = volKey(b);
+    if (ka !== kb) return ka - kb;
+    return a.id.localeCompare(b.id, undefined, { numeric: true });
+  });
 }
 
 async function get<T>(url: string): Promise<T> {
@@ -325,6 +344,8 @@ export interface PowerResult {
   disk?: Disk;
 }
 
+export type PowerError = Error & { status?: number; errKind?: string };
+
 // Streamed power op: posts with Accept: text/event-stream and invokes
 // onStep(step, detail) for each live step, resolving with the final message.
 export async function streamPower(
@@ -332,22 +353,56 @@ export async function streamPower(
   body: unknown,
   onStep: (step: string, detail: string) => void,
 ): Promise<PowerResult> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body ?? {}),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body ?? {}),
+    });
+  } catch (e: any) {
+    throw new Error(netErrorText(e));
+  }
   if (!res.ok || !res.body) {
     const j = await res.json().catch(() => null);
-    throw new Error(j?.error || `HTTP ${res.status}`);
+    const err = new Error(j?.error || httpErrorText(res.status)) as PowerError;
+    err.status = res.status;
+    if (j?.errKind) err.errKind = j.errKind;
+    throw err;
   }
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = "";
   let final: PowerResult | null = null;
+
+  const consumeChunk = (raw: string) => {
+    for (const line of raw.split("\n")) {
+      const trimmed = line.replace(/\r$/, "");
+      if (!trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload) continue;
+      try {
+        const j = JSON.parse(payload);
+        if (j.done) {
+          if (!j.ok) {
+            const err = new Error(j.error || "操作失败") as PowerError;
+            if (j.errKind) err.errKind = j.errKind;
+            throw err;
+          }
+          final = { ok: true, message: j.message || "完成" };
+        } else if (j.step) {
+          onStep(j.step, j.detail || "");
+        }
+      } catch (e) {
+        if (e instanceof SyntaxError) continue;
+        throw e;
+      }
+    }
+  };
+
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -357,26 +412,17 @@ export async function streamPower(
     while ((idx = buf.indexOf("\n\n")) >= 0) {
       const raw = buf.slice(0, idx);
       buf = buf.slice(idx + 2);
-      for (const line of raw.split("\n")) {
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (!payload) continue;
-        try {
-          const j = JSON.parse(payload);
-          if (j.done) {
-            if (!j.ok) throw new Error(j.error || "操作失败");
-            final = { ok: true, message: j.message || "完成" };
-          } else if (j.step) {
-            onStep(j.step, j.detail || "");
-          }
-        } catch (e) {
-          if (e instanceof SyntaxError) continue;
-          throw e;
-        }
-      }
+      consumeChunk(raw);
     }
   }
-  return final ?? { ok: true, message: "完成" };
+  buf += dec.decode();
+  if (buf.trim()) {
+    consumeChunk(buf);
+  }
+  if (!final) {
+    throw new Error("与后端实时连接中断，请刷新确认磁盘最新状态");
+  }
+  return final;
 }
 
 export interface PowerEvent {
@@ -422,9 +468,11 @@ export const api = {
 };
 
 // Relative "x 前" / duration formatting for power events & offline duration.
-export function fmtAgo(ts?: number): string {
+// Pass a reactive `nowSec` from callers so computed properties tick automatically.
+export function fmtAgo(ts?: number, nowSec?: number): string {
   if (!ts) return "—";
-  const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  const now = nowSec ?? Math.floor(Date.now() / 1000);
+  const s = Math.max(0, now - ts);
   if (s < 60) return `${s} 秒前`;
   const m = Math.floor(s / 60);
   if (m < 60) return `${m} 分钟前`;
@@ -590,7 +638,34 @@ export const ATTR_DESC: Record<number, string> = {
   254: "自由落体传感器触发（跌落保护）的次数。",
 };
 
+// Vendor-specific overrides where an attribute ID carries a distinct meaning
+// from the generic ATA table (prevents contradictory tooltips).
+const VENDOR_ATTR_DESC: Record<string, Record<number, string>> = {
+  smi: {
+    167: "慧荣主控闪存块的平均擦除计数。",
+    168: "闪存规格额定的最大擦除计数。",
+    169: "慧荣主控估算的剩余寿命百分比。",
+    241: "主机累计写入量（慧荣单位：32 MiB）。",
+    242: "主机累计读取量（慧荣单位：32 MiB）。",
+  },
+  phison: {
+    167: "SSD 写保护模式状态（异常保护时非零）。",
+    168: "SATA 物理层（PHY）链路错误累计。",
+    169: "闪存坏块率统计。",
+    218: "SATA 接口 CRC 校验错误次数。",
+    241: "群联主控累计主机写入量（常见单位：1 GiB）。",
+    242: "群联主控累计主机读取量（常见单位：1 GiB）。",
+  },
+  samsung: {
+    202: "三星主控 SSD 工作模式状态（非寿命百分比）。",
+  },
+};
+
 // Concise explanation for a SMART attribute (tooltip); empty when unknown.
-export function attrDesc(id: number): string {
+export function attrDesc(id: number, vendor?: string): string {
+  if (vendor) {
+    const vdesc = VENDOR_ATTR_DESC[vendor.toLowerCase()]?.[id];
+    if (vdesc) return vdesc;
+  }
   return ATTR_DESC[id] || "";
 }

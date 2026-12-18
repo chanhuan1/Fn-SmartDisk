@@ -1,0 +1,7 @@
+{
+  "smartctl": {"version": [7, 4], "exit_status": 0},
+  "device": {"name": "/dev/nvme0n1", "type": "nvme", "protocol": "NVMe"},
+  "model_name": "Samsung SSD 980 PRO 2TB",
+  "serial_number": "S69ENF0R987654B",
+  "power_mode": "ACTIVE"
+}

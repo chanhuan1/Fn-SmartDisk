@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import {
   api, fmtBytes, fmtHours, fmtPercent, fmtAgo, fmtTimeHMS,
   tempThresholds, tempColorOf, attrDesc,
-  type Disk, type Summary, type SmartAttr,
+  type Disk, type Summary, type SmartAttr, type ChainHop,
 } from "../api";
 import HealthBadge from "../components/HealthBadge.vue";
 import PowerConfirm from "../components/PowerConfirm.vue";
@@ -13,7 +13,7 @@ import SkeletonCards from "../components/SkeletonCards.vue";
 import SmartReadConfirm from "../components/SmartReadConfirm.vue";
 import {
   IconBack, IconRefresh, IconWarn, IconDisk, IconPowerOff, IconWake,
-  IconSearch, IconCheck, IconInfo,
+  IconSearch, IconCheck, IconInfo, IconCopy, IconClose, IconChevron, IconQuestion,
 } from "../icons";
 
 const props = defineProps<{ id: string }>();
@@ -25,6 +25,7 @@ const noteDraft = ref("");
 const noteSaving = ref(false);
 const noteError = ref("");
 const loading = ref(true);
+const refreshing = ref(false);
 const error = ref<string | null>(null);
 const confirmSmartRead = ref(false);
 const smartReadBusy = ref(false);
@@ -33,7 +34,12 @@ const now = ref(Math.floor(Date.now() / 1000));
 let ageTimer = 0;
 
 async function load(forceRefresh = false) {
-  loading.value = true;
+  const hasData = !!disk.value && disk.value.id === props.id;
+  if (hasData) {
+    refreshing.value = true;
+  } else {
+    loading.value = true;
+  }
   error.value = null;
   try {
     if (forceRefresh) {
@@ -44,39 +50,90 @@ async function load(forceRefresh = false) {
       disk.value = await api.disk(props.id);
     }
   } catch (e: any) {
-    error.value = e?.message || "无法读取磁盘详情";
+    const msg = e?.message || "无法读取磁盘详情";
+    if (hasData) {
+      pwToast.value = { ok: false, msg };
+      if (toastTimer) window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(() => (pwToast.value = null), 5000);
+    } else {
+      error.value = msg;
+    }
   } finally {
     loading.value = false;
+    refreshing.value = false;
   }
 }
 function requestSmartRefresh() {
-	if (disk.value?.smartDeferred) {
-		smartReadError.value = "";
-		confirmSmartRead.value = true;
-		return;
-	}
-	void load(true);
+  if (disk.value?.hibernated) return;
+  if (disk.value?.smartDeferred) {
+    smartReadError.value = "";
+    confirmSmartRead.value = true;
+    return;
+  }
+  void load(true);
 }
 
 async function readDeferredSmart() {
-	if (smartReadBusy.value || !disk.value) return;
-	smartReadBusy.value = true;
-	smartReadError.value = "";
-	try {
-		disk.value = await api.refreshDisk(props.id);
-		confirmSmartRead.value = false;
-	} catch (e: any) {
-		smartReadError.value = e?.message || "读取 SMART 失败，可重试或先查看基础信息";
-	} finally {
-		smartReadBusy.value = false;
-	}
+  if (smartReadBusy.value || !disk.value) return;
+  smartReadBusy.value = true;
+  smartReadError.value = "";
+  try {
+    disk.value = await api.refreshDisk(props.id);
+    confirmSmartRead.value = false;
+  } catch (e: any) {
+    smartReadError.value = e?.message || "读取 SMART 失败，可重试或先查看基础信息";
+  } finally {
+    smartReadBusy.value = false;
+  }
 }
 
+watch(
+  () => props.id,
+  () => {
+    noteEditing.value = false;
+    confirmSmartRead.value = false;
+    pwModal.value = null;
+    expandedAttr.value = null;
+    devStatsOpen.value = null;
+    void load();
+  },
+);
+
 onMounted(() => {
-	void load();
-	ageTimer = window.setInterval(() => (now.value = Math.floor(Date.now() / 1000)), 60_000);
+  void load();
+  ageTimer = window.setInterval(() => (now.value = Math.floor(Date.now() / 1000)), 60_000);
 });
-onUnmounted(() => window.clearInterval(ageTimer));
+onUnmounted(() => {
+  window.clearInterval(ageTimer);
+  if (toastTimer) window.clearTimeout(toastTimer);
+  if (copyTimer) window.clearTimeout(copyTimer);
+});
+
+// One-click clipboard copy (works in HTTPS Clipboard API and plain-HTTP LAN iframe).
+const copiedKey = ref<string | null>(null);
+let copyTimer = 0;
+async function copyText(key: string, val: string) {
+  if (!val || val === "未知" || val === "—") return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(val);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    copiedKey.value = key;
+    if (copyTimer) window.clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(() => (copiedKey.value = null), 1800);
+  } catch {
+    /* ignore clipboard permission denial */
+  }
+}
 
 const d = computed(() => disk.value);
 
@@ -121,7 +178,7 @@ const noteItems = computed<NoteItem[]>(() => {
   return (d.value?.healthNotes ?? []).map((text) => {
     let level: NoteLevel = "info";
     if (/各项指标正常/.test(text)) level = "ok";
-    else if (/无法读取|不可读|未知/.test(text)) level = "info";
+    else if (/暂缓读取|未启用|无法读取|不可读|未知/.test(text)) level = "info";
     else if (health === "危") level = "crit";
     else level = "warn";
     return { text, level };
@@ -130,9 +187,18 @@ const noteItems = computed<NoteItem[]>(() => {
 
 const showAttrs = computed(() => (d.value?.attrs?.length ?? 0) > 0);
 
-// --- SMART attribute filter (keyword + only-abnormal) ---
+// --- SMART attribute filter (keyword + only-abnormal + touch-friendly desc) ---
 const attrFilter = ref("");
 const attrOnlyAbnormal = ref(false);
+const expandedAttr = ref<number | null>(null);
+
+const abnormalAttrCount = computed(() =>
+  (d.value?.attrs ?? []).filter((a) => !!(a.critical || a.whenFailed)).length,
+);
+
+function toggleAttrDesc(id: number) {
+  expandedAttr.value = expandedAttr.value === id ? null : id;
+}
 
 const filteredAttrs = computed<SmartAttr[]>(() => {
   const all = d.value?.attrs ?? [];
@@ -254,8 +320,26 @@ const basicRows = computed(() => {
   }
   rows.push(
     { k: "生产日期", v: x.manufactureDate || "未知" },
-    { k: "SMART 支持", v: x.smartSupported ? (x.smartEnabled ? "已启用" : "已禁用") : "不支持" },
-    { k: "SMART 整体状态", v: x.smartAvail ? (x.smartOk ? "通过 (PASSED)" : "未通过 (FAILING)") : "不可读" },
+    {
+      k: "SMART 支持",
+      v: x.hibernated
+        ? "已下线"
+        : x.smartDeferred
+          ? "暂缓读取（休眠保护）"
+          : x.smartSupported
+            ? (x.smartEnabled ? "已启用" : "已禁用")
+            : "不支持",
+    },
+    {
+      k: "SMART 整体状态",
+      v: x.hibernated
+        ? "已下线"
+        : x.smartDeferred
+          ? "待确认读取"
+          : x.smartAvail
+            ? (x.smartSupported && !x.smartEnabled && !x.nvme ? "未启用" : x.smartOk ? "通过 (PASSED)" : "未通过 (FAILING)")
+            : "不可读",
+    },
   );
   return rows;
 });
@@ -265,15 +349,67 @@ const showErrorLog = computed(() => (d.value?.ataErrorLog?.length ?? 0) > 0);
 const showDevStats = computed(() => (d.value?.devStats?.length ?? 0) > 0);
 const showPartitions = computed(() => (d.value?.partitions?.length ?? 0) > 0);
 
-function chainIndent(depth?: number): string {
-  return `${Math.max(0, (depth ?? 1) - 1) * 18}px`;
+// Auto-collapse long device statistics lists unless flagged items exist.
+const devStatsOpen = ref<boolean | null>(null);
+const isDevStatsOpen = computed(() => {
+  if (devStatsOpen.value !== null) return devStatsOpen.value;
+  const list = d.value?.devStats ?? [];
+  return list.length <= 8 || list.some((s) => s.flagged);
+});
+
+// Group DFS preorder chain hops into visual branch rows:
+// - Every depth=1 hop (or sub-branch where depth <= prevDepth) starts a row.
+// - Strictly deeper hops flow horizontally with `→` on the same row.
+interface ChainRowGroup {
+  indent: number;
+  hops: ChainHop[];
+}
+const chainRows = computed<ChainRowGroup[]>(() => {
+  const chain = d.value?.chain ?? [];
+  const rows: ChainRowGroup[] = [];
+  let cur: ChainRowGroup | null = null;
+  let prevDepth = 0;
+  for (const h of chain) {
+    const dep = Math.max(1, h.depth ?? 1);
+    if (!cur || dep <= prevDepth) {
+      cur = { indent: dep - 1, hops: [h] };
+      rows.push(cur);
+    } else {
+      cur.hops.push(h);
+    }
+    prevDepth = dep;
+  }
+  return rows;
+});
+
+const isMultiBranchChain = computed(() => chainRows.value.length > 1);
+
+// Section quick-jump links (only rendered for sections present on this disk).
+const jumpLinks = computed(() => {
+  const x = d.value;
+  if (!x) return [] as { id: string; label: string }[];
+  const out: { id: string; label: string }[] = [
+    { id: "sec-metrics", label: "指标" },
+    { id: "sec-basic", label: "基本信息" },
+  ];
+  if (x.chain?.length) out.push({ id: "sec-chain", label: "存储链" });
+  if (showPartitions.value) out.push({ id: "sec-parts", label: "分区" });
+  if (showAttrs.value || (x.type === "NVMe" && nvmeRows.value.length)) {
+    out.push({ id: "sec-smart", label: "SMART" });
+  }
+  if (showTempHistory.value) out.push({ id: "sec-temp", label: "温度历史" });
+  if (showPhy.value || showBtrfs.value) out.push({ id: "sec-link-err", label: "链路与池错误" });
+  if (showSelfTests.value || showErrorLog.value || showDevStats.value) {
+    out.push({ id: "sec-logs", label: "自检与统计" });
+  }
+  return out;
+});
+
+function jumpTo(id: string) {
+  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-function chainArrow(index: number): string {
-  const chain = d.value?.chain ?? [];
-  if (index === 0) return "→";
-  return (chain[index]?.depth ?? 1) <= (chain[index - 1]?.depth ?? 1) ? "↳" : "→";
-}
+const copyableBasicKeys = new Set(["型号", "序列号", "WWN / EUI-64"]);
 
 const showTempHistory = computed(() => {
   const t = d.value?.tempHistory;
@@ -310,6 +446,7 @@ function powerStateText(s?: string): string {
 // --- power control ---
 const pwModal = ref<"offline" | "wake" | null>(null);
 const pwToast = ref<{ ok: boolean; msg: string } | null>(null);
+let toastTimer = 0;
 
 // Offline button tooltip: spell out the blast radius of the action.
 const offlineTip = computed(() => {
@@ -341,7 +478,8 @@ async function onPwDone(ok: boolean, message: string) {
   if (ok) {
     pwModal.value = null;
     pwToast.value = { ok, msg: message };
-    setTimeout(() => (pwToast.value = null), 5000);
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => (pwToast.value = null), 5000);
     await load(); // power operation already patched the cached disk state
   }
 }
@@ -349,7 +487,7 @@ async function onPwDone(ok: boolean, message: string) {
 const collectedText = computed(() => {
   const t = d.value?.collectedAt;
   if (!t) return "";
-  return `${fmtAgo(t)} · ${fmtTimeHMS(t)}`;
+  return `${fmtAgo(t, now.value)} · ${fmtTimeHMS(t)}`;
 });
 const dataIsStale = computed(() => {
 	const t = d.value?.collectedAt;
@@ -383,42 +521,78 @@ const dataIsStale = computed(() => {
           </h1>
           <div class="detail-meta">
             <span>设备 <b>{{ d.name }}</b></span>
-            <span>序列号 <b>{{ d.serial || "—" }}</b></span>
+            <span class="meta-copy">
+              序列号 <b>{{ d.serial || "—" }}</b>
+              <button
+                v-if="d.serial"
+                type="button"
+                class="copy-btn"
+                :class="{ ok: copiedKey === 'head-sn' }"
+                :title="copiedKey === 'head-sn' ? '已复制' : '复制序列号'"
+                @click="copyText('head-sn', d.serial)"
+              >
+                <IconCheck v-if="copiedKey === 'head-sn'" :size="12" />
+                <IconCopy v-else :size="12" />
+              </button>
+            </span>
             <span>接口 <b>{{ d.interface }}</b></span>
             <span v-if="d.bridge">桥接 <b>{{ d.bridge.chip }}</b></span>
             <span v-if="collectedText" class="gen-time" :class="{ stale: dataIsStale }" title="上次采集时间">上次采集 {{ collectedText }}</span>
             <span v-if="dataIsStale" class="stale-label">数据已超过 24 小时</span>
           </div>
         </div>
-        <div class="detail-ops">
-          <template v-if="!d.hibernated">
+        <div class="detail-ops-col">
+          <div class="detail-ops">
+            <template v-if="!d.hibernated">
+              <button
+                type="button"
+                class="btn danger" :disabled="!d.canOffline"
+                :title="offlineTip"
+                @click="pwModal = 'offline'"
+              ><IconPowerOff :size="14" /> 深度下线</button>
+            </template>
+            <button v-else type="button" class="btn mint" title="让设备恢复 running 并重扫总线，独立分区按 UUID 补挂载" @click="pwModal = 'wake'"><IconWake :size="14" /> 唤醒</button>
             <button
-              class="btn danger" :disabled="!d.canOffline"
-              :title="offlineTip"
-              @click="pwModal = 'offline'"
-            ><IconPowerOff :size="14" /> 深度下线</button>
-          </template>
-          <button v-else class="btn primary" title="让设备恢复 running 并重扫总线；之后需在飞牛硬盘设置里点「挂载硬盘」" @click="pwModal = 'wake'"><IconWake :size="14" /> 唤醒</button>
-          <button class="btn" title="只重新采集这一块盘（可能唤醒休眠中的磁盘）" @click="requestSmartRefresh"><IconRefresh :size="15" /> 刷新</button>
+              type="button"
+              class="btn"
+              :disabled="loading || refreshing || d.hibernated"
+              :title="d.hibernated ? '磁盘已深度下线，请先唤醒后再刷新' : '只重新采集这一块盘（可能唤醒休眠中的磁盘）'"
+              @click="requestSmartRefresh"
+            ><IconRefresh :size="15" :class="{ spin: refreshing }" /> {{ refreshing ? "刷新中…" : "刷新" }}</button>
+          </div>
+          <div v-if="!d.hibernated && !d.canOffline && d.noOfflineReason" class="detail-ops-hint">
+            {{ d.noOfflineReason }}
+          </div>
         </div>
       </div>
+
+      <!-- section quick jump bar -->
+      <nav v-if="jumpLinks.length > 2" class="jump-bar" aria-label="详情区块导航">
+        <button
+          v-for="item in jumpLinks"
+          :key="item.id"
+          type="button"
+          class="jump-pill"
+          @click="jumpTo(item.id)"
+        >{{ item.label }}</button>
+      </nav>
 
       <div v-if="d.smartDeferred" class="deferred-banner">
         <IconWarn :size="15" />
         <span>为避免唤醒休眠盘，SMART 数据暂未读取；当前显示的是基础信息。</span>
-        <button class="btn sm" @click="confirmSmartRead = true">读取 SMART</button>
+        <button type="button" class="btn sm" @click="confirmSmartRead = true">读取 SMART</button>
       </div>
 
       <div v-if="pwToast" class="pw-note" :class="pwToast.ok ? 'ok' : 'err'">{{ pwToast.msg }}</div>
 
       <!-- metric cards: usage intensity group -->
-      <div class="metric-group">使用强度</div>
+      <div id="sec-metrics" class="metric-group jump-target">使用强度</div>
       <div class="cards">
         <div class="metric">
           <div class="k">容量</div>
           <div class="v" style="font-size:19px">{{ fmtBytes(d.capacity) }}</div>
           <div class="lifebar" v-if="d.usagePercent >= 0">
-            <span :style="{ width: d.usagePercent + '%', background: d.usagePercent >= 90 ? 'var(--crit)' : d.usagePercent >= 75 ? 'var(--warn)' : 'var(--acc)' }"></span>
+            <span :style="{ width: Math.min(100, Math.max(0, d.usagePercent)) + '%', background: d.usagePercent >= 90 ? 'var(--crit)' : d.usagePercent >= 75 ? 'var(--warn)' : 'var(--acc)' }"></span>
           </div>
           <div class="foot" v-if="d.usagePercent >= 0">已用 {{ fmtBytes(d.usedCapacity) }}（{{ d.usagePercent }}%）</div>
         </div>
@@ -463,7 +637,7 @@ const dataIsStale = computed(() => {
           <div class="k">剩余写入寿命</div>
           <div class="v">{{ fmtPercent(d.percentLifeRemain) }}</div>
           <div class="lifebar">
-            <span :style="{ width: Math.min(d.percentUsed, 100) + '%', background: lifeColor }"></span>
+            <span :style="{ width: clampPct(d.percentLifeRemain >= 0 ? d.percentLifeRemain : 100 - d.percentUsed) + '%', background: lifeColor }"></span>
           </div>
           <div class="foot">已用 {{ fmtPercent(d.percentUsed) }}</div>
           <div class="foot" v-if="d.lifeSource" style="color:var(--ink-3)">{{ d.lifeSource }}</div>
@@ -513,10 +687,10 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- basic info -->
-      <div class="section">
+      <div id="sec-basic" class="section jump-target">
         <div class="section-h">
           <h3>基本信息</h3>
-          <button v-if="!noteEditing" class="btn sm" @click="startEditNote" title="添加或修改本盘备注（按序列号持久化，重启/换槽不丢失）">
+          <button v-if="!noteEditing" type="button" class="btn sm" @click="startEditNote" title="添加或修改本盘备注（按序列号持久化，重启/换槽不丢失）">
             {{ d.userNote ? "编辑备注" : "添加备注" }}
           </button>
         </div>
@@ -528,8 +702,8 @@ const dataIsStale = computed(() => {
             ></textarea>
             <div class="note-actions">
               <span class="note-count" :class="{ over: noteDraft.length >= 200 }">{{ noteDraft.length }}/200</span>
-              <button class="btn sm" :disabled="noteSaving" @click="cancelEditNote">取消</button>
-              <button class="btn sm primary" :disabled="noteSaving" @click="saveNote">
+              <button type="button" class="btn sm" :disabled="noteSaving" @click="cancelEditNote">取消</button>
+              <button type="button" class="btn sm mint" :disabled="noteSaving" @click="saveNote">
                 {{ noteSaving ? "保存中…" : "保存" }}
               </button>
             </div>
@@ -542,12 +716,28 @@ const dataIsStale = computed(() => {
             <span>{{ d.userNote }}</span>
           </div>
         </div>
-        <div class="section-b pad0">
+        <div class="section-b pad0" style="overflow-x:auto">
           <table class="attrs">
             <tbody>
               <tr v-for="r in basicRows" :key="r.k">
-                <td class="name" style="width:180px">{{ r.k }}</td>
-                <td>{{ r.v }}</td>
+                <td class="name basic-k">{{ r.k }}</td>
+                <td class="basic-v">
+                  <span class="val-wrap">
+                    <span>{{ r.v }}</span>
+                    <button
+                      v-if="copyableBasicKeys.has(r.k) && r.v && r.v !== '未知'"
+                      type="button"
+                      class="copy-btn"
+                      :class="{ ok: copiedKey === 'basic-' + r.k }"
+                      :title="copiedKey === 'basic-' + r.k ? '已复制' : '复制' + r.k"
+                      @click="copyText('basic-' + r.k, r.v)"
+                    >
+                      <IconCheck v-if="copiedKey === 'basic-' + r.k" :size="12" />
+                      <IconCopy v-else :size="12" />
+                      <span v-if="copiedKey === 'basic-' + r.k" class="copy-ok">已复制</span>
+                    </button>
+                  </span>
+                </td>
               </tr>
               <template v-if="d.bridge">
                 <tr>
@@ -582,20 +772,20 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- storage chain -->
-      <div class="section" v-if="d.chain && d.chain.length">
+      <div id="sec-chain" class="section jump-target" v-if="d.chain && d.chain.length">
         <div class="section-h">
           <h3>存储链</h3>
           <span class="hint" style="font-size:12px;color:var(--ink-3)">{{ d.role }}</span>
         </div>
         <div class="section-b">
-          <div class="chain">
+          <div v-if="!isMultiBranchChain" class="chain">
             <div class="chain-node disk">
               <div class="chain-name">{{ d.id }}</div>
               <div class="chain-type">物理盘</div>
             </div>
             <template v-for="(h, i) in d.chain" :key="i">
-              <div class="chain-arrow" :style="{ marginLeft: chainIndent(h.depth) }">{{ chainArrow(i) }}</div>
-              <div class="chain-node" :style="{ marginLeft: chainIndent(h.depth) }">
+              <div class="chain-arrow">→</div>
+              <div class="chain-node">
                 <div class="chain-name">{{ h.name }}</div>
                 <div class="chain-type">{{ h.type }}<span v-if="h.label"> · {{ h.label }}</span></div>
                 <div class="chain-sub" v-if="h.mountPoint">{{ h.mountPoint }}</div>
@@ -603,11 +793,34 @@ const dataIsStale = computed(() => {
               </div>
             </template>
           </div>
+          <div v-else class="chain tree">
+            <div class="chain-node disk">
+              <div class="chain-name">{{ d.id }}</div>
+              <div class="chain-type">物理盘</div>
+            </div>
+            <div
+              v-for="(row, ri) in chainRows"
+              :key="ri"
+              class="chain-row"
+              :style="{ '--depth': row.indent }"
+            >
+              <div class="chain-arrow">↳</div>
+              <template v-for="(h, hi) in row.hops" :key="hi">
+                <div v-if="hi > 0" class="chain-arrow">→</div>
+                <div class="chain-node">
+                  <div class="chain-name">{{ h.name }}</div>
+                  <div class="chain-type">{{ h.type }}<span v-if="h.label"> · {{ h.label }}</span></div>
+                  <div class="chain-sub" v-if="h.mountPoint">{{ h.mountPoint }}</div>
+                  <div class="chain-sub" v-else-if="h.size">{{ fmtBytes(h.size) }}</div>
+                </div>
+              </template>
+            </div>
+          </div>
         </div>
       </div>
 
       <!-- D: partitions -->
-      <div class="section" v-if="showPartitions">
+      <div id="sec-parts" class="section jump-target" v-if="showPartitions">
         <div class="section-h">
           <h3>分区 / 文件系统</h3>
           <span class="hint" style="font-size:12px;color:var(--ink-3)">共 {{ d.partitions!.length }} 个分区</span>
@@ -615,16 +828,16 @@ const dataIsStale = computed(() => {
         <div class="section-b pad0" style="overflow-x:auto">
           <table class="attrs">
             <thead>
-              <tr><th>分区</th><th>大小</th><th>文件系统</th><th>挂载点</th><th>已用</th><th>使用率</th></tr>
+              <tr><th>分区</th><th class="num">大小</th><th>文件系统</th><th>挂载点</th><th class="num">已用</th><th class="num">使用率</th></tr>
             </thead>
             <tbody>
               <tr v-for="p in d.partitions" :key="p.name">
                 <td class="name">{{ p.name }}</td>
-                <td>{{ fmtBytes(p.size) }}</td>
+                <td class="num">{{ fmtBytes(p.size) }}</td>
                 <td>{{ p.fsType || "-" }}<span v-if="p.label" style="color:var(--ink-3)"> ({{ p.label }})</span></td>
                 <td>{{ p.mountPoint || "-" }}</td>
-                <td>{{ p.used > 0 ? fmtBytes(p.used) : "-" }}</td>
-                <td>
+                <td class="num">{{ p.used > 0 ? fmtBytes(p.used) : "-" }}</td>
+                <td class="num part-pct">
                   <template v-if="p.usePercent >= 0">
                     <span :style="{ color: p.usePercent >= 90 ? 'var(--crit)' : p.usePercent >= 75 ? 'var(--warn)' : 'inherit' }">{{ p.usePercent }}%</span>
                     <div class="minibar" style="margin-top:4px">
@@ -640,17 +853,24 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- SMART attributes -->
-      <div class="section" v-if="showAttrs">
+      <div id="sec-smart" class="section jump-target" v-if="showAttrs">
         <div class="section-h">
           <h3>SMART 属性</h3>
           <div class="attr-tools">
-            <label class="attr-search">
+            <div class="attr-search">
               <IconSearch :size="13" />
-              <input v-model="attrFilter" type="text" placeholder="筛选 ID / 名称" />
-            </label>
+              <input v-model="attrFilter" type="text" aria-label="筛选 SMART 属性" placeholder="筛选 ID / 名称" />
+              <button
+                v-if="attrFilter"
+                type="button"
+                class="search-clear"
+                aria-label="清空筛选"
+                @click="attrFilter = ''"
+              ><IconClose :size="12" /></button>
+            </div>
             <label class="attr-abn">
               <input type="checkbox" v-model="attrOnlyAbnormal" />
-              只看异常
+              只看异常<span v-if="abnormalAttrCount" class="abn-cnt">({{ abnormalAttrCount }})</span>
             </label>
             <span class="hint" style="font-size:12px;color:var(--ink-3)">
               {{ filteredAttrs.length }} / {{ d.attrs!.length }} 项
@@ -661,22 +881,40 @@ const dataIsStale = computed(() => {
           <table class="attrs">
             <thead>
               <tr>
-                <th>ID</th><th>属性(中文)</th><th>当前值</th><th>最差值</th><th>阈值</th><th>原始值</th><th>状态</th>
+                <th class="num">ID</th><th>属性(中文)</th><th class="num">当前值</th><th class="num">最差值</th><th class="num">阈值</th><th class="num">原始值</th><th>状态</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="a in filteredAttrs" :key="a.id" :class="{ critical: a.critical || a.whenFailed }">
-                <td>{{ a.id }}</td>
-                <td class="name" :title="attrDesc(a.id)">
-                  {{ a.cn || a.name }}<span v-if="a.important" class="star" title="关键健康指标">*</span>
-                  <div v-if="a.cn" class="en-sub">{{ a.name }}</div>
-                </td>
-                <td>{{ a.value }}</td>
-                <td>{{ a.worst }}</td>
-                <td>{{ a.thresh }}</td>
-                <td>{{ a.raw || a.rawValue }}</td>
-                <td>{{ a.whenFailed ? a.whenFailed : (a.critical ? "关注" : "正常") }}</td>
-              </tr>
+              <template v-for="a in filteredAttrs" :key="a.id">
+                <tr :class="{ critical: a.critical || a.whenFailed }">
+                  <td class="num">{{ a.id }}</td>
+                  <td class="name" :title="attrDesc(a.id, d.vendor)">
+                    <div class="attr-name-row">
+                      <span>{{ a.cn || a.name }}<span v-if="a.important" class="star" title="关键健康指标">*</span></span>
+                      <button
+                        v-if="attrDesc(a.id, d.vendor)"
+                        type="button"
+                        class="desc-btn"
+                        :class="{ open: expandedAttr === a.id }"
+                        :aria-expanded="expandedAttr === a.id"
+                        :title="expandedAttr === a.id ? '收起说明' : '查看属性说明'"
+                        @click="toggleAttrDesc(a.id)"
+                      ><IconQuestion :size="12" /></button>
+                    </div>
+                    <div v-if="a.cn" class="en-sub">{{ a.name }}</div>
+                  </td>
+                  <td class="num">{{ a.value }}</td>
+                  <td class="num">{{ a.worst }}</td>
+                  <td class="num">{{ a.thresh }}</td>
+                  <td class="num">{{ a.raw || a.rawValue }}</td>
+                  <td>{{ a.whenFailed ? a.whenFailed : (a.critical ? "关注" : "正常") }}</td>
+                </tr>
+                <tr v-if="expandedAttr === a.id && attrDesc(a.id, d.vendor)" class="attr-desc-row">
+                  <td colspan="7">
+                    <span class="desc-pill"><IconInfo :size="12" /> {{ attrDesc(a.id, d.vendor) }}</span>
+                  </td>
+                </tr>
+              </template>
             </tbody>
           </table>
           <div v-if="!filteredAttrs.length" class="attr-empty">没有匹配的属性</div>
@@ -684,7 +922,7 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- NVMe SMART / Health log -->
-      <div class="section" v-if="d.type === 'NVMe' && nvmeRows.length">
+      <div :id="showAttrs ? undefined : 'sec-smart'" class="section jump-target" v-if="d.type === 'NVMe' && nvmeRows.length">
         <div class="section-h">
           <h3>NVMe SMART / 健康信息日志</h3>
           <span class="hint" style="font-size:12px;color:var(--ink-3)">共 {{ nvmeRows.length }} 项</span>
@@ -697,15 +935,15 @@ const dataIsStale = computed(() => {
             <tbody>
               <tr v-for="r in nvmeRows" :key="r.k" :class="{ critical: r.warn }">
                 <td class="name">{{ r.k }}</td>
-                <td>{{ r.v }}</td>
+                <td class="mono-val">{{ r.v }}</td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <!-- no SMART -->
-      <div v-else-if="!d.smartAvail" class="section">
+      <!-- no SMART (hide for intentionally deferred / offlined drives) -->
+      <div v-else-if="!d.smartAvail && !d.smartDeferred && !d.hibernated" class="section">
         <div class="section-b">
           <div class="state-box" style="padding:30px 20px">
             <div class="icon"><IconDisk :size="30" /></div>
@@ -716,7 +954,7 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- SCT temperature history -->
-      <div class="section" v-if="showTempHistory">
+      <div id="sec-temp" class="section jump-target" v-if="showTempHistory">
         <div class="section-h"><h3>温度历史（盘内记录）</h3></div>
         <div class="section-b">
           <TempRangeBar :history="d.tempHistory!" :type="d.type" />
@@ -724,11 +962,11 @@ const dataIsStale = computed(() => {
             <tbody>
               <tr v-if="d.tempHistory!.overTempMin > 0">
                 <td class="name" style="width:220px">超温累计时间</td>
-                <td style="color:var(--warn)">{{ d.tempHistory!.overTempMin }} 分钟</td>
+                <td class="num" style="color:var(--warn)">{{ d.tempHistory!.overTempMin }} 分钟</td>
               </tr>
               <tr v-if="d.tempHistory!.underTempMin > 0">
                 <td class="name">低温累计时间</td>
-                <td>{{ d.tempHistory!.underTempMin }} 分钟</td>
+                <td class="num">{{ d.tempHistory!.underTempMin }} 分钟</td>
               </tr>
             </tbody>
           </table>
@@ -736,7 +974,7 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- SATA PHY link errors -->
-      <div class="section" v-if="showPhy">
+      <div id="sec-link-err" class="section jump-target" v-if="showPhy">
         <div class="section-h">
           <h3>SATA 链路错误计数</h3>
           <span class="hint" style="font-size:12px" :style="{ color: phyHasErrors ? 'var(--warn)' : 'var(--good)' }">
@@ -745,12 +983,12 @@ const dataIsStale = computed(() => {
         </div>
         <div class="section-b pad0" style="overflow-x:auto">
           <table class="attrs">
-            <thead><tr><th>事件</th><th>中文</th><th>计数</th></tr></thead>
+            <thead><tr><th>事件</th><th>中文</th><th class="num">计数</th></tr></thead>
             <tbody>
               <tr v-for="(e, i) in d.sataPhy" :key="i" :class="{ critical: e.value > 0 }">
                 <td>{{ e.name }}</td>
                 <td class="cn">{{ e.cn || "-" }}</td>
-                <td>{{ e.value }}</td>
+                <td class="num">{{ e.value }}</td>
               </tr>
             </tbody>
           </table>
@@ -758,7 +996,7 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- btrfs pool errors -->
-      <div class="section" v-if="showBtrfs">
+      <div :id="showPhy ? undefined : 'sec-link-err'" class="section jump-target" v-if="showBtrfs">
         <div class="section-h">
           <h3>btrfs 存储池错误计数</h3>
           <span class="hint" style="font-size:12px" :style="{ color: btrfsTotal > 0 ? 'var(--warn)' : 'var(--good)' }">
@@ -767,22 +1005,22 @@ const dataIsStale = computed(() => {
         </div>
         <div class="section-b pad0" style="overflow-x:auto">
           <table class="attrs">
-            <thead><tr><th>类型</th><th>说明</th><th>计数</th></tr></thead>
+            <thead><tr><th>类型</th><th>说明</th><th class="num">计数</th></tr></thead>
             <tbody>
               <tr :class="{ critical: d.btrfsErrs!.writeIOErrs > 0 }">
-                <td>write_io_errs</td><td class="cn">写入 IO 错误</td><td>{{ d.btrfsErrs!.writeIOErrs }}</td>
+                <td class="mono-val">write_io_errs</td><td class="cn">写入 IO 错误</td><td class="num">{{ d.btrfsErrs!.writeIOErrs }}</td>
               </tr>
               <tr :class="{ critical: d.btrfsErrs!.readIOErrs > 0 }">
-                <td>read_io_errs</td><td class="cn">读取 IO 错误</td><td>{{ d.btrfsErrs!.readIOErrs }}</td>
+                <td class="mono-val">read_io_errs</td><td class="cn">读取 IO 错误</td><td class="num">{{ d.btrfsErrs!.readIOErrs }}</td>
               </tr>
               <tr :class="{ critical: d.btrfsErrs!.flushIOErrs > 0 }">
-                <td>flush_io_errs</td><td class="cn">刷写 IO 错误</td><td>{{ d.btrfsErrs!.flushIOErrs }}</td>
+                <td class="mono-val">flush_io_errs</td><td class="cn">刷写 IO 错误</td><td class="num">{{ d.btrfsErrs!.flushIOErrs }}</td>
               </tr>
               <tr :class="{ critical: d.btrfsErrs!.corruptionErrs > 0 }">
-                <td>corruption_errs</td><td class="cn">校验和/数据损坏错误</td><td>{{ d.btrfsErrs!.corruptionErrs }}</td>
+                <td class="mono-val">corruption_errs</td><td class="cn">校验和/数据损坏错误</td><td class="num">{{ d.btrfsErrs!.corruptionErrs }}</td>
               </tr>
               <tr :class="{ critical: d.btrfsErrs!.generationErrs > 0 }">
-                <td>generation_errs</td><td class="cn">代际校验错误</td><td>{{ d.btrfsErrs!.generationErrs }}</td>
+                <td class="mono-val">generation_errs</td><td class="cn">代际校验错误</td><td class="num">{{ d.btrfsErrs!.generationErrs }}</td>
               </tr>
             </tbody>
           </table>
@@ -790,7 +1028,7 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- A: self-test history -->
-      <div class="section" v-if="showSelfTests">
+      <div id="sec-logs" class="section jump-target" v-if="showSelfTests">
         <div class="section-h">
           <h3>自检历史</h3>
           <span class="hint" style="font-size:12px;color:var(--ink-3)">共 {{ d.selfTests!.length }} 次</span>
@@ -798,14 +1036,14 @@ const dataIsStale = computed(() => {
         <div class="section-b pad0" style="overflow-x:auto">
           <table class="attrs">
             <thead>
-              <tr><th>类型</th><th>结果</th><th>运行时(通电小时)</th><th>首个错误 LBA</th></tr>
+              <tr><th>类型</th><th>结果</th><th class="num">运行时(通电小时)</th><th class="num">首个错误 LBA</th></tr>
             </thead>
             <tbody>
               <tr v-for="(t, i) in d.selfTests" :key="i">
                 <td class="name">{{ t.typeCn || t.type }}<span v-if="t.typeCn" class="en-sub"> {{ t.type }}</span></td>
                 <td :style="{ color: t.passed ? 'var(--good)' : 'var(--warn)' }">{{ t.statusCn || t.status }}</td>
-                <td>{{ t.lifetimeH }}</td>
-                <td>{{ t.lbaFirstErr || "-" }}</td>
+                <td class="num">{{ t.lifetimeH }}</td>
+                <td class="num">{{ t.lbaFirstErr || "-" }}</td>
               </tr>
             </tbody>
           </table>
@@ -813,7 +1051,7 @@ const dataIsStale = computed(() => {
       </div>
 
       <!-- A: ATA error log -->
-      <div class="section" v-if="showErrorLog">
+      <div :id="showSelfTests ? undefined : 'sec-logs'" class="section jump-target" v-if="showErrorLog">
         <div class="section-h">
           <h3>SMART 错误日志</h3>
           <span class="hint" style="font-size:12px;color:var(--warn)">共 {{ d.ataErrorLog!.length }} 条</span>
@@ -821,34 +1059,42 @@ const dataIsStale = computed(() => {
         <div class="section-b pad0" style="overflow-x:auto">
           <table class="attrs">
             <thead>
-              <tr><th>#</th><th>描述</th><th>发生时(通电小时)</th></tr>
+              <tr><th class="num">#</th><th>描述</th><th class="num">发生时(通电小时)</th></tr>
             </thead>
             <tbody>
               <tr v-for="e in d.ataErrorLog" :key="e.errorNum" class="critical">
-                <td>{{ e.errorNum }}</td>
+                <td class="num">{{ e.errorNum }}</td>
                 <td class="name">{{ e.description || "-" }}</td>
-                <td>{{ e.lifetimeH }}</td>
+                <td class="num">{{ e.lifetimeH }}</td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <!-- A: device statistics -->
-      <div class="section" v-if="showDevStats">
+      <!-- A: device statistics (collapsible for long lists) -->
+      <div :id="(showSelfTests || showErrorLog) ? undefined : 'sec-logs'" class="section jump-target" v-if="showDevStats">
         <div class="section-h">
           <h3>设备统计</h3>
-          <span class="hint" style="font-size:12px;color:var(--ink-3)">共 {{ d.devStats!.length }} 项</span>
+          <button
+            type="button"
+            class="collapse-btn"
+            :aria-expanded="isDevStatsOpen"
+            @click="devStatsOpen = !isDevStatsOpen"
+          >
+            <span>共 {{ d.devStats!.length }} 项 · {{ isDevStatsOpen ? "收起" : "展开" }}</span>
+            <IconChevron :size="14" class="chev" :class="{ open: isDevStatsOpen }" />
+          </button>
         </div>
-        <div class="section-b pad0" style="overflow-x:auto">
+        <div v-if="isDevStatsOpen" class="section-b pad0" style="overflow-x:auto">
           <table class="attrs">
             <thead>
-              <tr><th style="width:60%">项目</th><th>值</th></tr>
+              <tr><th style="width:60%">项目</th><th class="num">值</th></tr>
             </thead>
             <tbody>
               <tr v-for="(s, i) in d.devStats" :key="i" :class="{ critical: s.flagged }">
                 <td class="name">{{ s.cn || s.name }}<span v-if="s.cn" class="en-sub"> {{ s.name }}</span></td>
-                <td>{{ s.value }}</td>
+                <td class="num">{{ s.value }}</td>
               </tr>
             </tbody>
           </table>
@@ -878,6 +1124,68 @@ const dataIsStale = computed(() => {
 </template>
 
 <style scoped>
+.jump-target { scroll-margin-top: 64px; }
+.jump-bar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+  overflow-x: auto; scrollbar-width: none;
+  margin: -6px 0 18px; padding: 2px 0 4px;
+}
+.jump-bar::-webkit-scrollbar { display: none; }
+.jump-pill {
+  flex: none; background: var(--panel-2); border: 1px solid var(--line-soft);
+  border-radius: 999px; color: var(--ink-3); font-size: 12px; font-weight: 600;
+  padding: 4px 12px; cursor: pointer; font-family: var(--font-sans); white-space: nowrap;
+  transition: color .15s, border-color .15s, background .15s;
+}
+.jump-pill:hover { color: var(--ink); border-color: rgba(63,193,212,.45); background: var(--panel-3); }
+.meta-copy, .val-wrap { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.basic-k { width: 180px; }
+.basic-v { overflow-wrap: anywhere; }
+.part-pct { min-width: 88px; }
+@media (max-width: 520px) {
+  .basic-k { width: 112px; }
+}
+.copy-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: transparent; border: 1px solid transparent; border-radius: 5px;
+  color: var(--ink-3); cursor: pointer; padding: 2px 5px; font-size: 11px; font-family: var(--font-sans);
+  transition: color .15s, border-color .15s, background .15s;
+}
+.copy-btn:hover { color: var(--acc); border-color: var(--line); background: var(--panel-3); }
+.copy-btn.ok { color: var(--good); }
+.copy-ok { font-weight: 600; }
+.search-clear {
+  position: absolute; right: 6px; background: none; border: none; padding: 2px;
+  color: var(--ink-3); cursor: pointer; display: inline-grid; place-items: center; border-radius: 4px;
+}
+.search-clear svg { position: static; width: 12px; height: 12px; pointer-events: auto; }
+.search-clear:hover { color: var(--ink); background: var(--panel-2); }
+.attr-search input { padding-right: 26px; }
+.abn-cnt { margin-left: 3px; color: var(--warn); font-family: var(--font-mono); font-size: 11.5px; font-weight: 700; }
+.attr-name-row { display: inline-flex; align-items: center; gap: 6px; }
+.desc-btn {
+  display: inline-grid; place-items: center; padding: 1px; border-radius: 50%;
+  background: transparent; border: none; color: var(--ink-3); cursor: pointer;
+  transition: color .15s, background .15s;
+}
+.desc-btn:hover, .desc-btn.open { color: var(--acc); background: rgba(63,193,212,.14); }
+.attr-desc-row td {
+  background: rgba(63,193,212,.05) !important;
+  padding: 7px 14px 9px !important;
+  font-size: 12px; color: var(--ink-2);
+}
+.desc-pill { display: inline-flex; align-items: flex-start; gap: 6px; line-height: 1.5; }
+.desc-pill svg { color: var(--acc); flex: none; margin-top: 3px; }
+.mono-val { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.collapse-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: transparent; border: 1px solid var(--line); border-radius: 6px;
+  color: var(--ink-2); font-size: 12px; font-weight: 600; font-family: var(--font-sans);
+  padding: 3px 10px; cursor: pointer;
+}
+.collapse-btn:hover { color: var(--ink); border-color: var(--acc); }
+.chev { transition: transform .18s; }
+.chev.open { transform: rotate(180deg); }
 .user-note {
   display: flex; gap: 8px; align-items: flex-start;
   color: var(--ink-2); font-size: 13px; line-height: 1.6;
@@ -895,12 +1203,13 @@ const dataIsStale = computed(() => {
 .note-count { margin-right: auto; color: var(--ink-3); font-size: 11.5px; font-family: var(--font-mono); }
 .note-count.over { color: var(--crit); }
 .note-err { color: var(--crit); font-size: 12px; }
-.btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
-.btn.sm.primary { background: #4fe0b0; border-color: #4fe0b0; color: #053326; font-weight: 700; }
-.btn.sm.primary:hover:not(:disabled) { background: #6bf0c2; }
+.detail-ops-col { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
 .detail-ops { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.btn.danger { color: var(--crit); border-color: rgba(236,91,82,.4); background: rgba(236,91,82,.1); }
-.btn.danger:hover:not(:disabled) { background: rgba(236,91,82,.18); border-color: var(--crit); }
+.detail-ops-hint { font-size: 11px; color: var(--ink-3); text-align: right; max-width: 240px; line-height: 1.4; }
+@media (max-width: 640px) {
+  .detail-ops-col { align-items: flex-start; }
+  .detail-ops-hint { text-align: left; }
+}
 .pw-note { margin-bottom: 16px; padding: 11px 14px; border-radius: 9px; font-size: 13px; font-weight: 600; }
 .pw-note.ok { background: rgba(67,201,117,.12); border: 1px solid rgba(67,201,117,.4); color: var(--good); }
 .pw-note.err { background: rgba(236,91,82,.12); border: 1px solid rgba(236,91,82,.4); color: var(--crit); }

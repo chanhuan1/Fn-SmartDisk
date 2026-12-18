@@ -24,3 +24,16 @@ func TestListenAddrDoesNotImplyPackagedPort(t *testing.T) {
 		t.Fatalf("explicit Port=%q", got)
 	}
 }
+
+func TestDataDirPrefersTrimPkgVarAndGatewayPrefixCase(t *testing.T) {
+	t.Setenv("SMARTDISK_DATA_DIR", "")
+	t.Setenv("TRIM_PKGVAR", "/var/apps/SmartDisk/var")
+	t.Setenv("TRIM_APPDATA", "/tmp/other")
+	cfg := Load()
+	if cfg.DataDir != "/var/apps/SmartDisk/var" {
+		t.Fatalf("DataDir=%q want /var/apps/SmartDisk/var", cfg.DataDir)
+	}
+	if cfg.GatewayPrefix != "/app/SmartDisk" {
+		t.Fatalf("default GatewayPrefix=%q want /app/SmartDisk", cfg.GatewayPrefix)
+	}
+}

@@ -1,5 +1,15 @@
 #!/bin/bash
+# Called after upgrade. Verify the bundled binary exists and restore execute
+# permissions on the server binary, CLI wrapper, optional tools, and CGI entry.
 
-### This script is called after the user upgrades the application.
+BIN="${TRIM_APPDEST}/server/smartdisk"
+
+if [ ! -f "${BIN}" ]; then
+    echo "SmartDisk binary missing after upgrade." > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    exit 1
+fi
+chmod +x "${BIN}" 2>/dev/null || true
+chmod +x "${TRIM_APPDEST}"/bin/* 2>/dev/null || true
+chmod +x "${TRIM_APPDEST}/ui/index.cgi" 2>/dev/null || true
 
 exit 0

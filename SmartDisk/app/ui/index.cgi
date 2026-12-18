@@ -78,8 +78,15 @@ X-Content-Type-Options: nosniff
         });
         const body = await response.text();
         if (response.ok && !/invalid token/i.test(body)) {
-          location.replace(`${target}?_=${Date.now()}`);
-          return;
+          try {
+            const parsed = JSON.parse(body);
+            if (parsed && parsed.ok === true) {
+              location.replace(`${target}?_=${Date.now()}`);
+              return;
+            }
+          } catch {
+            // Gateway returned a non-JSON 200 (e.g. HTML redirect); keep waiting.
+          }
         }
         if (response.status === 403) {
           status.textContent = "需要飞牛管理员权限，请使用管理员账号登录后重试。";

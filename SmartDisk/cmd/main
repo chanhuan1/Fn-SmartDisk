@@ -31,9 +31,33 @@ log_msg() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
 }
 
+rotate_log() {
+    if [ -f "${LOG_FILE}" ]; then
+        local size=0
+        size=$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)
+        if [ "${size}" -gt 5242880 ]; then
+            mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
+        fi
+    fi
+}
+
+# Verify the PID actually belongs to our installed server binary so a recycled
+# PID after crash/reboot is never mistaken for SmartDisk or killed as root.
+owned_process() {
+    local pid="$1"
+    [ -n "${pid}" ] || return 1
+    if [ ! -d /proc ]; then
+        return 0
+    fi
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    local argv0=""
+    argv0=$(tr '\0' '\n' < "/proc/${pid}/cmdline" | head -n 1)
+    [ "${argv0}" = "${APP_BIN}" ]
+}
+
 check_process() {
     local pid=$1
-    kill -0 "${pid}" 2>/dev/null
+    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null && owned_process "${pid}"
 }
 
 status() {
@@ -58,14 +82,31 @@ start_process() {
         log_msg "ERROR: binary not found at ${APP_BIN}"
         return 1
     fi
+    rotate_log
+    rm -f "${SMARTDISK_GATEWAY_SOCKET}"
     log_msg "starting smartdisk (gateway ${SMARTDISK_GATEWAY_PREFIX})"
     "${APP_BIN}" >> "${LOG_FILE}" 2>&1 &
     printf "%s" "$!" > "${PID_FILE}"
-    sleep 1
+    local tries=0
+    while [ ${tries} -lt 25 ]; do
+        if ! status; then
+            echo "SmartDisk failed to start; see ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+            log_msg "ERROR: process exited at startup"
+            return 1
+        fi
+        if [ -S "${SMARTDISK_GATEWAY_SOCKET}" ]; then
+            break
+        fi
+        sleep 0.2
+        tries=$((tries + 1))
+    done
     if ! status; then
         echo "SmartDisk failed to start; see ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
         log_msg "ERROR: process exited at startup"
         return 1
+    fi
+    if [ ! -S "${SMARTDISK_GATEWAY_SOCKET}" ]; then
+        log_msg "WARN: gateway socket not ready within 5s, process is still alive"
     fi
     log_msg "started pid $(cat "${PID_FILE}")"
     return 0

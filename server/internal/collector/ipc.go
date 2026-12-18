@@ -7,10 +7,36 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"smartdisk/internal/model"
 )
+
+var umaskMu sync.Mutex
+
+// ListenUnixSecure binds a Unix domain socket under a restrictive umask so
+// there is never a permission window before chmod tightens access.
+func ListenUnixSecure(sockPath string, mode os.FileMode) (net.Listener, error) {
+	if mode == 0 {
+		mode = 0o600
+	}
+	_ = os.Remove(sockPath)
+	umaskMu.Lock()
+	old := syscall.Umask(0o077)
+	ln, err := net.Listen("unix", sockPath)
+	syscall.Umask(old)
+	umaskMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(sockPath, mode); err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return ln, nil
+}
 
 // request is the IPC envelope from web panel to collector daemon.
 type request struct {
@@ -41,13 +67,10 @@ type response struct {
 // panel. Only local processes can connect; the socket is created with 0600
 // so only the same user (root / the panel via group) can reach it.
 func ServeDaemon(ctx context.Context, c *Collector, sockPath string) error {
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	ln, err := ListenUnixSecure(sockPath, 0o600)
 	if err != nil {
 		return err
 	}
-	// Restrict access: owner read/write only.
-	_ = os.Chmod(sockPath, 0o600)
 
 	go func() {
 		<-ctx.Done()
@@ -97,7 +120,7 @@ func handleConn(c *Collector, conn net.Conn) {
 			power, err = c.WakeWithSteps(ctx, req.ID, steps)
 		}
 		if err != nil {
-			resp = response{Type: "result", OK: false, Error: err.Error()}
+			resp = response{Type: "result", OK: false, Error: err.Error(), ErrKind: errKind(err)}
 		} else {
 			resp = response{Type: "result", OK: true, Power: power}
 		}
@@ -123,10 +146,10 @@ func handleConn(c *Collector, conn net.Conn) {
 	case "get":
 		d, err := c.Get(ctx, req.ID)
 		if err != nil {
-			resp = response{OK: false, Error: err.Error()}
-		} else if d == nil {
-			resp = response{OK: false, Error: "not found"}
+			resp = response{OK: false, Error: err.Error(), ErrKind: errKind(err)}
 		} else {
+			// Return OK with nil Disk when missing so httpapi maps it to 404
+			// (matching localSource) rather than 502 Bad Gateway.
 			resp = response{OK: true, Disk: d}
 		}
 	case "refreshdisk":
@@ -171,8 +194,6 @@ func handleConn(c *Collector, conn net.Conn) {
 		d, err := c.SetNote(ctx, req.ID, req.Note)
 		if err != nil {
 			resp = response{OK: false, Error: err.Error(), ErrKind: errKind(err)}
-		} else if d == nil {
-			resp = response{OK: false, Error: "not found"}
 		} else {
 			resp = response{OK: true, Disk: d}
 		}
@@ -182,6 +203,10 @@ func handleConn(c *Collector, conn net.Conn) {
 	resp.Type = "result"
 	_ = enc.Encode(resp)
 }
+
+// ErrKind maps collector sentinel errors to a wire-safe token shared by both
+// IPC and HTTP SSE error payloads.
+func ErrKind(err error) string { return errKind(err) }
 
 // errKind maps collector sentinel errors to a wire-safe token. The client
 // rebuilds the sentinel so httpapi keeps its semantic HTTP status mapping
@@ -225,10 +250,23 @@ func sentinelForKind(kind string) error {
 	}
 }
 
-// clientError reconstructs a sentinel when the response carries one; plain
-// text otherwise preserves the daemon's message for display.
+// wrappedSentinelError preserves both errors.Is matching against a sentinel
+// and the detailed message sent by the collector daemon.
+type wrappedSentinelError struct {
+	sentinel error
+	msg      string
+}
+
+func (e wrappedSentinelError) Error() string { return e.msg }
+func (e wrappedSentinelError) Unwrap() error { return e.sentinel }
+
+// clientError reconstructs a sentinel when the response carries one while
+// preserving the daemon's detailed message for display.
 func clientError(resp *response) error {
 	if kind := sentinelForKind(resp.ErrKind); kind != nil {
+		if resp.Error != "" {
+			return wrappedSentinelError{sentinel: kind, msg: resp.Error}
+		}
 		return kind
 	}
 	if resp.Error != "" {
@@ -241,11 +279,23 @@ func clientError(resp *response) error {
 type Client struct{ SockPath string }
 
 func (cl Client) callContext(ctx context.Context, req request) (*response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	conn, err := dialer.DialContext(ctx, "unix", cl.SockPath)
 	if err != nil {
 		return nil, err
 	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	defer close(done)
 	defer conn.Close()
 	timeout := 65 * time.Second
 	if req.Op == "powerlog" {

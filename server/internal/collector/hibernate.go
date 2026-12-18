@@ -156,20 +156,46 @@ func (s *hibernateStore) saveLocked() error {
 	return nil
 }
 
+// cloneRecord returns a deep copy of r so callers cannot mutate store slices.
+func cloneRecord(r *HibernateRecord) HibernateRecord {
+	cp := *r
+	cp.Roles = append([]string(nil), r.Roles...)
+	cp.VolumePaths = append([]string(nil), r.VolumePaths...)
+	cp.PartUUIDs = append([]string(nil), r.PartUUIDs...)
+	cp.Mounts = append([]MountRef(nil), r.Mounts...)
+	return cp
+}
+
 // upsertFromDisk refreshes the recovery data for a live disk. Never touches
 // the Offline flag, so a collected (online) disk keeps its record fresh.
 func (s *hibernateStore) upsertFromDisk(d *model.Disk) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.recs == nil {
+		s.recs = map[string]*HibernateRecord{}
+	}
 	key := stableKey(d)
+	legacyKey := "dev:" + d.ID
+	var migratedLegacy *HibernateRecord
 	r := s.recs[key]
 	newRecord := false
 	if r == nil {
-		r = &HibernateRecord{}
-		newRecord = true
-		s.recs[key] = r
+		if key != legacyKey {
+			if legacy := s.recs[legacyKey]; legacy != nil {
+				cp := cloneRecord(legacy)
+				migratedLegacy = &cp
+				r = legacy
+				s.recs[key] = r
+				delete(s.recs, legacyKey)
+			}
+		}
+		if r == nil {
+			r = &HibernateRecord{}
+			newRecord = true
+			s.recs[key] = r
+		}
 	}
-	old := *r
+	old := cloneRecord(r)
 	r.ID = d.ID
 	r.Name = d.Name
 	r.Model = d.Model
@@ -183,8 +209,8 @@ func (s *hibernateStore) upsertFromDisk(d *model.Disk) error {
 	r.System = isSystemDisk(d)
 	r.VolumePaths = append([]string(nil), d.VolumePaths...)
 	r.RaidMember = isRaidMember(d)
-	r.PartUUIDs = r.PartUUIDs[:0]
-	r.Mounts = r.Mounts[:0]
+	r.PartUUIDs = nil
+	r.Mounts = nil
 	mountedSet := map[string]bool{}
 	mountPtSet := map[string]bool{}
 	for _, p := range d.Partitions {
@@ -199,12 +225,19 @@ func (s *hibernateStore) upsertFromDisk(d *model.Disk) error {
 	}
 	// Also record UUIDs/mount points seen along the storage chain. A disk that
 	// feeds an md array (RAID 成员) must NOT have its chain mounts restored by
-	// hand: the kernel reassembles the array on rescan and the fs comes back on
-	// its own, so those mounts are marked Noauto.
-	underRaid := false
+	// hand: track raidDepth per branch so a RAID branch never leaks Noauto
+	// onto a sibling non-RAID branch on the same disk.
+	raidDepth := 0
 	for _, hop := range d.Chain {
-		if hop.IsRaid {
-			underRaid = true
+		depth := hop.Depth
+		if depth <= 0 {
+			depth = 1
+		}
+		if raidDepth > 0 && depth <= raidDepth {
+			raidDepth = 0
+		}
+		if hop.IsRaid && raidDepth == 0 {
+			raidDepth = depth
 		}
 		if hop.UUID == "" {
 			continue
@@ -231,7 +264,7 @@ func (s *hibernateStore) upsertFromDisk(d *model.Disk) error {
 		}
 		if !dupMount {
 			mr := MountRef{UUID: hop.UUID, MountPoint: hop.MountPoint}
-			if underRaid {
+			if raidDepth > 0 {
 				mr.Noauto = true
 			}
 			r.Mounts = append(r.Mounts, mr)
@@ -240,7 +273,10 @@ func (s *hibernateStore) upsertFromDisk(d *model.Disk) error {
 	}
 	r.UpdatedAt = time.Now().Unix()
 	if err := s.saveLocked(); err != nil {
-		if newRecord {
+		if migratedLegacy != nil {
+			delete(s.recs, key)
+			s.recs[legacyKey] = migratedLegacy
+		} else if newRecord {
 			delete(s.recs, key)
 		} else {
 			*r = old
@@ -313,26 +349,60 @@ func (s *hibernateStore) noteFor(d *model.Disk) string {
 }
 
 // setNote updates the user note on the record matching this disk, creating a
-// minimal record when none exists (e.g. note added before first full scan).
+// minimal record with stable identity fields when none exists.
 func (s *hibernateStore) setNote(d *model.Disk, note string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.recs == nil {
+		s.recs = map[string]*HibernateRecord{}
+	}
 	key := stableKey(d)
+	legacyKey := "dev:" + d.ID
+	var migratedLegacy *HibernateRecord
 	r := s.recs[key]
 	newRecord := false
 	if r == nil {
-		if note == "" {
-			return nil
+		if key != legacyKey {
+			if legacy := s.recs[legacyKey]; legacy != nil {
+				cp := cloneRecord(legacy)
+				migratedLegacy = &cp
+				r = legacy
+				s.recs[key] = r
+				delete(s.recs, legacyKey)
+			}
 		}
-		r = &HibernateRecord{ID: d.ID, Name: d.Name}
-		s.recs[key] = r
-		newRecord = true
+		if r == nil {
+			if note == "" {
+				return nil
+			}
+			r = &HibernateRecord{
+				ID:     d.ID,
+				Name:   d.Name,
+				Model:  d.Model,
+				Serial: d.Serial,
+				WWN:    d.WWN,
+			}
+			s.recs[key] = r
+			newRecord = true
+		}
 	}
-	old := *r
+	old := cloneRecord(r)
+	if r.Serial == "" && d.Serial != "" {
+		r.Serial = d.Serial
+	}
+	if r.WWN == "" && d.WWN != "" {
+		r.WWN = d.WWN
+	}
+	if r.Model == "" && d.Model != "" {
+		r.Model = d.Model
+	}
 	r.Note = note
 	r.UpdatedAt = time.Now().Unix()
 	if err := s.saveLocked(); err != nil {
-		if newRecord {
+		if migratedLegacy != nil {
+			delete(s.recs, key)
+			s.recs[legacyKey] = migratedLegacy
+		} else if newRecord {
 			delete(s.recs, key)
 		} else {
 			*r = old
@@ -350,12 +420,12 @@ func (s *hibernateStore) saveWithRollbackLocked(r *HibernateRecord, old Hibernat
 	return nil
 }
 
-// get returns a copy of the record for key, or nil.
+// get returns a deep copy of the record for key, or nil.
 func (s *hibernateStore) get(key string) *HibernateRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r := s.recs[key]; r != nil {
-		cp := *r
+		cp := cloneRecord(r)
 		return &cp
 	}
 	return nil
@@ -371,20 +441,20 @@ func (s *hibernateStore) getByDisk(d *model.Disk) *HibernateRecord {
 	return s.get("dev:" + d.ID)
 }
 
-// offlineRecords returns copies of all records flagged offline.
+// offlineRecords returns deep copies of all records flagged offline.
 func (s *hibernateStore) offlineRecords() []HibernateRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []HibernateRecord
 	for _, r := range s.recs {
 		if r.Offline {
-			out = append(out, *r)
+			out = append(out, cloneRecord(r))
 		}
 	}
 	return out
 }
 
-// pendingRecords returns copies of operations interrupted before sysfs
+// pendingRecords returns deep copies of operations interrupted before sysfs
 // offline could be finalized.
 func (s *hibernateStore) pendingRecords() []HibernateRecord {
 	s.mu.Lock()
@@ -392,7 +462,7 @@ func (s *hibernateStore) pendingRecords() []HibernateRecord {
 	var out []HibernateRecord
 	for _, r := range s.recs {
 		if r.PendingOffline {
-			out = append(out, *r)
+			out = append(out, cloneRecord(r))
 		}
 	}
 	return out

@@ -10,5 +10,6 @@ if [ ! -f "${BIN}" ]; then
 fi
 chmod +x "${BIN}" 2>/dev/null || true
 chmod +x "${TRIM_APPDEST}"/bin/* 2>/dev/null || true
+chmod +x "${TRIM_APPDEST}/ui/index.cgi" 2>/dev/null || true
 
 exit 0

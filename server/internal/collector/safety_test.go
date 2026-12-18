@@ -243,3 +243,190 @@ func TestNotePersistenceFailureIsReturned(t *testing.T) {
 		t.Fatalf("failed note write mutated memory: %+v", rec)
 	}
 }
+
+func TestWakeRemountFailurePreservesMountsAndCacheWakeButton(t *testing.T) {
+	c, _ := newTestCollector(t, baseResp(sataHDDLsblk, "ACTIVE"))
+	if _, err := c.List(context.Background()); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if _, err := c.Offline(context.Background(), "sda", false, false); err != nil {
+		t.Fatalf("Offline: %v", err)
+	}
+	oldStat := statDevice
+	statDevice = func(string) (os.FileInfo, error) { return nil, nil }
+	defer func() { statDevice = oldStat }()
+
+	// Simulate real failed remount: mount errors AND lsblk shows no mountpoint.
+	unmounted := `{"blockdevices":[{"name":"sda","path":"/dev/sda","type":"disk","tran":"sata",
+	"size":"2000398934016","model":"WDC WD40","serial":"WD-WX11","rota":true,
+	"children":[{"name":"sda1","path":"/dev/sda1","type":"part","size":"2000396746752",
+	"fstype":"ext4","uuid":"uu-11"}]}]}`
+	resp := baseResp(unmounted, "ACTIVE")
+	delete(resp, "mount")
+	c.run = &scriptRunner{resp: resp}
+
+	res, err := c.Wake(context.Background(), "sda")
+	if err != nil {
+		t.Fatalf("Wake: %v", err)
+	}
+	if res.Disk == nil || !res.Disk.Hibernated || !res.Disk.CanWake {
+		t.Fatalf("Wake result lost Hibernated/CanWake on remount failure: %+v", res.Disk)
+	}
+	// Recovery mounts in hibernate.json must NOT be wiped by refreshSingleDiskLocked.
+	rec := c.hibernate.get("sn:WD-WX11")
+	if rec == nil || !rec.Offline || len(rec.Mounts) != 1 || rec.Mounts[0].MountPoint != "/vol9" {
+		t.Fatalf("hibernate recovery mounts wiped on failed remount: %+v", rec)
+	}
+	// Cached overview must still expose CanWake + OfflineAt so the UI offers retry.
+	disks, err := c.List(context.Background())
+	if err != nil || len(disks) != 1 || !disks[0].CanWake || disks[0].ToSummary().OfflineAt == 0 {
+		t.Fatalf("cached disk lost CanWake or OfflineAt: %+v err=%v", disks, err)
+	}
+}
+
+func TestRefreshDiskOnKernelOfflineDiskPreservesRecoveryMounts(t *testing.T) {
+	resp := baseResp(sataHDDLsblk, "ACTIVE")
+	c, _ := newTestCollector(t, resp)
+	if _, err := c.Offline(context.Background(), "sda", false, false); err != nil {
+		t.Fatalf("Offline: %v", err)
+	}
+	unmounted := `{"blockdevices":[{"name":"sda","path":"/dev/sda","type":"disk","tran":"sata",
+	"size":"2000398934016","model":"WDC WD40","serial":"WD-WX11","rota":true}]}`
+	resp2 := baseResp(unmounted, "ACTIVE")
+	resp2["cat /sys/block/sda/device/state"] = "offline\n"
+	c.run = &scriptRunner{resp: resp2}
+
+	d, err := c.RefreshDisk(context.Background(), "sda")
+	if err != nil {
+		t.Fatalf("RefreshDisk: %v", err)
+	}
+	if !d.Hibernated || !d.CanWake || d.PowerState != "offline" {
+		t.Fatalf("RefreshDisk cleared offline state: %+v", d)
+	}
+	rec := c.hibernate.get("sn:WD-WX11")
+	if rec == nil || !rec.Offline || len(rec.Mounts) != 1 || rec.Mounts[0].MountPoint != "/vol9" {
+		t.Fatalf("RefreshDisk wiped offline recovery mounts: %+v", rec)
+	}
+}
+
+func TestOfflineAbortsAndRollsBackWhenHdparmFails(t *testing.T) {
+	c, r := newTestCollector(t, baseResp(sataHDDLsblk, "ACTIVE"))
+	c.run = &failCommandRunner{inner: r, prefix: "hdparm -y", err: errors.New("hdparm missing")}
+	if _, err := c.Offline(context.Background(), "sda", false, false); err == nil {
+		t.Fatal("Offline must fail when hdparm -y fails")
+	}
+	for _, call := range r.calls {
+		if strings.HasPrefix(call, "sh -c echo offline") {
+			t.Fatalf("isolated spinning disk after hdparm failure: %q", call)
+		}
+	}
+	rolledBack := false
+	for _, call := range r.calls {
+		if call == "mount UUID=uu-11 /vol9" {
+			rolledBack = true
+		}
+	}
+	if !rolledBack {
+		t.Fatalf("did not roll back mount after hdparm failure: %v", r.calls)
+	}
+}
+
+func TestMultiBranchUnderRaidDoesNotLeakToNonRaidLVM(t *testing.T) {
+	store := loadHibernateStore("")
+	d := &model.Disk{
+		ID: "sdd", Serial: "SER-MULTI",
+		Chain: []model.ChainHop{
+			{Name: "sdd1", Depth: 1, IsRaid: true, UUID: "raid-uu"},
+			{Name: "md0", Depth: 2, IsRaid: true, UUID: "btrfs-uu", MountPoint: "/vol3"},
+			{Name: "sdd2", Depth: 1, IsRaid: false, UUID: "pv-uu"},
+			{Name: "vg-lv", Depth: 2, IsRaid: false, UUID: "lv-uu", MountPoint: "/vol8"},
+		},
+	}
+	if err := store.upsertFromDisk(d); err != nil {
+		t.Fatal(err)
+	}
+	rec := store.get("sn:SER-MULTI")
+	if rec == nil || len(rec.Mounts) != 2 {
+		t.Fatalf("bad mounts: %+v", rec)
+	}
+	for _, m := range rec.Mounts {
+		if m.MountPoint == "/vol3" && !m.Noauto {
+			t.Errorf("/vol3 should be Noauto")
+		}
+		if m.MountPoint == "/vol8" && m.Noauto {
+			t.Errorf("non-RAID LVM branch /vol8 wrongly leaked Noauto=true")
+		}
+	}
+}
+
+func TestSetNotePreservesSerialIdentityAndBtrfsUsesDevicePath(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "hibernate.json")
+	s := loadHibernateStore(p)
+	d := &model.Disk{ID: "sda", Name: "/dev/sda", Serial: "SN-NOTE-1", Model: "WDC"}
+	if err := s.setNote(d, "冷备盘"); err != nil {
+		t.Fatal(err)
+	}
+	// Reload from disk and verify it is still indexed by serial after reboot.
+	s2 := loadHibernateStore(p)
+	relettered := &model.Disk{ID: "sdd", Name: "/dev/sdd", Serial: "SN-NOTE-1"}
+	if got := s2.noteFor(relettered); got != "冷备盘" {
+		t.Fatalf("note lost after reload+reletter: got %q", got)
+	}
+
+	// btrfs multi-device pool matching /dev/mapper/trim_vol-0 via DevicePath.
+	disk := &model.Disk{
+		ID:          "sda",
+		VolumePaths: []string{"/vol2"},
+		Chain: []model.ChainHop{
+			{Name: "trim_vol-0", DevicePath: "/dev/mapper/trim_vol-0", FsType: "btrfs", MountPoint: "/vol2", Depth: 3},
+		},
+	}
+	if got := chainDeviceForMount(disk, "/vol2"); got != "/dev/mapper/trim_vol-0" {
+		t.Fatalf("chainDeviceForMount=%q want /dev/mapper/trim_vol-0", got)
+	}
+}
+
+func TestParsePowerStateHandlesRealSmartctlJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{"json73_active", `{"smartctl":{"exit_status":0},"power_mode":"ACTIVE or IDLE"}`, "active"},
+		{"json73_standby", `{"smartctl":{"exit_status":2},"power_mode":"STANDBY"}`, "standby"},
+		{"json73_sleep", `{"smartctl":{"exit_status":2,"messages":[{"string":"Device is in SLEEP mode, exit(2)"}]}}`, "standby"},
+		{"json70_awake_no_power_mode", `{"smartctl":{"exit_status":0},"model_name":"WDC WD40"}`, "active"},
+		{"json_not_implemented", `{"smartctl":{"exit_status":0,"messages":[{"string":"CHECK POWER MODE not implemented, ignoring -n option"}]},"model_name":"USB"}`, ""},
+		{"text_model_name_false_positive", "Device Model: WD Active Idle 4TB\n", ""},
+		{"text_standby_line", "Device is in STANDBY mode, exit(2)\n", "standby"},
+	}
+	for _, tc := range cases {
+		if got := parsePowerState(tc.out); got != tc.want {
+			t.Errorf("%s: parsePowerState=%q want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRaidUsageDeduplicatedAndClamped(t *testing.T) {
+	// Two 4TB disks sharing one 8TB RAID0/5 filesystem with 6TB used.
+	const raidTwo = `{"blockdevices":[
+	  {"name":"sda","path":"/dev/sda","type":"disk","tran":"sata","size":"4000000000000","model":"WD4","serial":"S1","rota":true,
+	   "children":[{"name":"md0","path":"/dev/md0","type":"raid0","fstype":"btrfs","uuid":"pool-1","mountpoint":"/vol2","fsused":"6000000000000","fssize":"8000000000000"}]},
+	  {"name":"sdb","path":"/dev/sdb","type":"disk","tran":"sata","size":"4000000000000","model":"WD4","serial":"S2","rota":true,
+	   "children":[{"name":"md0","path":"/dev/md0","type":"raid0","fstype":"btrfs","uuid":"pool-1","mountpoint":"/vol2","fsused":"6000000000000","fssize":"8000000000000"}]}
+	]}`
+	c, _ := newTestCollector(t, baseResp(raidTwo, "ACTIVE"))
+	disks, err := c.List(context.Background())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, d := range disks {
+		if d.UsagePercent > 100 || d.UsagePercent != 75 {
+			t.Fatalf("disk %s usagePercent=%d want 75 (clamped against fssize)", d.ID, d.UsagePercent)
+		}
+	}
+	if got := model.DedupedTotalUsed(disks); got != 6000000000000 {
+		t.Fatalf("DedupedTotalUsed=%d want 6000000000000 (not double-counted)", got)
+	}
+}

@@ -8,9 +8,13 @@ const props = withDefaults(defineProps<{ kind?: "overview" | "detail" | "power" 
 
 <template>
   <div v-if="props.kind === 'overview'" class="sk-wrap" aria-busy="true" aria-label="正在加载">
-    <div class="sk-strip">
-      <div v-for="i in 4" :key="'s' + i" class="sk sk-stat"></div>
+    <div class="sk-strip-row">
+      <div class="sk sk-pill" style="width: 96px"></div>
+      <div class="sk sk-pill" style="width: 84px"></div>
+      <div class="sk sk-pill" style="width: 92px"></div>
+      <div class="sk sk-pill" style="width: 220px"></div>
     </div>
+    <div class="sk sk-subhead"></div>
     <div class="sk-grid">
       <div v-for="i in 6" :key="'c' + i" class="sk sk-card">
         <div class="sk-line" style="width: 55%"></div>
@@ -29,7 +33,6 @@ const props = withDefaults(defineProps<{ kind?: "overview" | "detail" | "power" 
   </div>
 
   <div v-else class="sk-wrap" aria-busy="true" aria-label="正在加载">
-    <div class="sk sk-block" style="height: 76px"></div>
     <div class="sk sk-row" v-for="i in 5" :key="'r' + i"></div>
   </div>
 </template>
@@ -48,15 +51,23 @@ const props = withDefaults(defineProps<{ kind?: "overview" | "detail" | "power" 
 }
 @keyframes sk-shine { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
 
-.sk-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 24px; }
-.sk-stat { height: 84px; }
+.sk-strip-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+.sk-pill { height: 28px; border-radius: 999px; }
+.sk-subhead { height: 22px; width: 140px; border-radius: 6px; margin-bottom: 13px; }
 .sk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
-.sk-card { height: 168px; padding: 16px; }
+.sk-card { height: 172px; padding: 16px; }
 .sk-line { height: 12px; border-radius: 6px; background: var(--panel-3); margin: 14px 0; }
 
 .sk-head { height: 64px; margin-bottom: 18px; }
 .sk-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 13px; margin-bottom: 22px; }
 .sk-metric { height: 96px; }
 .sk-block { height: 220px; margin-bottom: 18px; }
-.sk-row { height: 58px; margin-bottom: 10px; }
+.sk-row { height: 64px; margin-bottom: 10px; }
+@media (max-width: 860px) {
+  .sk-grid { grid-template-columns: minmax(0, 1fr); }
+  .sk-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 480px) {
+  .sk-cards { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

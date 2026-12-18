@@ -231,9 +231,12 @@ type PowerEvent struct {
 // ChainHop is one step in a disk's storage chain.
 type ChainHop struct {
 	Name       string `json:"name"`
-	Type       string `json:"type"` // disk/part/raid1/lvm/btrfs/ext4/vfat
+	DevicePath string `json:"devicePath,omitempty"` // actual /dev path (e.g. /dev/mapper/trim_vol-0)
+	Type       string `json:"type"`                 // disk/part/raid1/lvm/btrfs/ext4/vfat
+	FsType     string `json:"fsType,omitempty"`     // filesystem type reported by lsblk
 	Label      string `json:"label,omitempty"`
 	Size       int64  `json:"size,omitempty"`
+	FsUsed     int64  `json:"fsUsed,omitempty"` // bytes used on this node when mounted
 	UUID       string `json:"uuid,omitempty"`
 	MountPoint string `json:"mountPoint,omitempty"`
 	Depth      int    `json:"depth,omitempty"`      // indentation depth in the flat chain view
@@ -348,6 +351,7 @@ type Summary struct {
 	Controller       string        `json:"controller,omitempty"`
 	PowerState       string        `json:"powerState,omitempty"`
 	Hibernated       bool          `json:"hibernated,omitempty"`
+	OfflineAt        int64         `json:"offlineAt,omitempty"`
 	CanSleep         bool          `json:"canSleep"`
 	CanOffline       bool          `json:"canOffline"`
 	CanWake          bool          `json:"canWake"`
@@ -380,6 +384,7 @@ func (d *Disk) ToSummary() Summary {
 		Controller:       d.Controller,
 		PowerState:       d.PowerState,
 		Hibernated:       d.Hibernated,
+		OfflineAt:        d.OfflineAt,
 		CanSleep:         d.CanSleep,
 		CanOffline:       d.CanOffline,
 		CanWake:          d.CanWake,
@@ -398,7 +403,44 @@ func (d *Disk) ToSummary() Summary {
 type Overview struct {
 	Disks     []Summary `json:"disks"`
 	Count     int       `json:"count"`
-	Generated int64     `json:"generated"` // unix seconds
+	TotalUsed int64     `json:"totalUsed,omitempty"` // deduplicated mounted filesystem usage across all disks
+	Generated int64     `json:"generated"`           // unix seconds
 	Mock      bool      `json:"mock"`
 	Error     string    `json:"error,omitempty"`
+}
+
+// DedupedTotalUsed sums mounted filesystem usage across all disks while
+// counting shared RAID/LVM volumes only once.
+func DedupedTotalUsed(disks []Disk) int64 {
+	seen := map[string]bool{}
+	var total int64
+	for i := range disks {
+		d := &disks[i]
+		countedFromChain := false
+		for _, hop := range d.Chain {
+			if hop.FsUsed <= 0 {
+				continue
+			}
+			countedFromChain = true
+			var key string
+			switch {
+			case hop.UUID != "":
+				key = "uuid:" + hop.UUID
+			case hop.MountPoint != "":
+				key = "mp:" + hop.MountPoint
+			case hop.DevicePath != "":
+				key = "dev:" + hop.DevicePath
+			default:
+				key = "disk:" + d.ID + ":" + hop.Name
+			}
+			if !seen[key] {
+				seen[key] = true
+				total += hop.FsUsed
+			}
+		}
+		if !countedFromChain && d.UsedCapacity > 0 {
+			total += d.UsedCapacity
+		}
+	}
+	return total
 }

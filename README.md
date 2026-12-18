@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.3.0-44d0c7">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.4.0-44d0c7">
   <img alt="Platform" src="https://img.shields.io/badge/platform-fnOS%20x86__64-147d8f">
   <img alt="Stack" src="https://img.shields.io/badge/stack-Go%20%2B%20Vue%203-80d98b">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-6f8090">
@@ -59,7 +59,7 @@ Fn-SmartDisk 是面向飞牛 fnOS 的原生 `.fpk` 应用，补齐官方磁盘�
 - **清楚区分普通休眠**：不是等待系统再次唤醒，而是主动进入更深的隔离状态。
 - **只在你确认后执行**：系统盘禁止操作；RAID 成员需要阵列降级确认；正在读写的磁盘需要数据风险确认。
 - **只支持 SATA 机械盘**：SSD、NVMe 和 USB 桥接盘不会出现深度休眠入口。
-- **手动唤醒**：唤醒后重扫总线、按 UUID 补挂载，并逐项检查原有卷是否恢复。
+- **手动唤醒**：唤醒后重扫总线，独立分区按 UUID 补挂载，RAID 存储池逐项检查回挂状态（未自动回挂时提示在存储管理中挂载）。
 - **可恢复的记录**：同步、卸载、停转和下线状态都有持久化记录；异常中断会在下次采集时校正。
 - **重启会重新上线**：fnOS 重启后磁盘会恢复为运行状态，这是系统级行为，不是后台自动唤醒。
 
@@ -87,7 +87,7 @@ Fn-SmartDisk 是面向飞牛 fnOS 的原生 `.fpk` 应用，补齐官方磁盘�
 | 操作 | 执行流程 | 适用条件 |
 |------|----------|----------|
 | 手动深度休眠 | `sync` → 懒卸载挂载卷 → 停转 → 内核 `device offline` | 仅 SATA 机械盘，且不是系统盘 |
-| 手动唤醒 | 内核 `running` → 等待设备 → 重扫总线 → 按 UUID 补挂载 | 已由本应用深度下线的磁盘 |
+| 手动唤醒 | 内核 `running` → 等待设备 → 重扫总线 → 独立分区按 UUID 补挂载 / RAID 池检查回挂 | 已由本应用深度下线的磁盘 |
 
 保护规则：
 

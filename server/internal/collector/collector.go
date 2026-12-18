@@ -54,6 +54,7 @@ func (c *Collector) buildOverviewJSON(disks []model.Disk) ([]byte, error) {
 	ov := model.Overview{
 		Disks:     sums,
 		Count:     len(sums),
+		TotalUsed: model.DedupedTotalUsed(disks),
 		Generated: newestCollectedAt(disks),
 		Mock:      c.cfg.MockDir != "",
 	}
@@ -113,6 +114,7 @@ type lsblkNode struct {
 	Serial      string      `json:"serial"`
 	Rota        *bool       `json:"rota"`
 	FsUsed      json.Number `json:"fsused"` // bytes used on this (partition) node
+	FsSize      json.Number `json:"fssize"` // total filesystem size on this node
 	FsUsePct    string      `json:"fsuse%"` // e.g. "42%"
 	FsType      string      `json:"fstype"`
 	Label       string      `json:"label"`
@@ -145,7 +147,7 @@ func (c *Collector) List(ctx context.Context) ([]model.Disk, error) {
 	if disks, ok := c.snapshot(); ok {
 		return disks, nil
 	}
-	return c.collectAndPublish(ctx)
+	return c.collectAndPublish(ctx, true)
 }
 
 // Refresh forces a fresh collection, bypassing and replacing the cache.
@@ -154,7 +156,16 @@ func (c *Collector) List(ctx context.Context) ([]model.Disk, error) {
 func (c *Collector) Refresh(ctx context.Context) ([]model.Disk, error) {
 	c.scanMu.Lock()
 	defer c.scanMu.Unlock()
-	return c.collectAndPublish(ctx)
+	return c.collectAndPublish(ctx, true)
+}
+
+// Scan performs an explicit full SMART scan across every disk, including
+// rotational drives that are currently in standby (which may wake them).
+// Used by `smartdisk-cli scan`.
+func (c *Collector) Scan(ctx context.Context) ([]model.Disk, error) {
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+	return c.collectAndPublish(ctx, false)
 }
 
 func cloneDisks(disks []model.Disk) []model.Disk {
@@ -305,18 +316,23 @@ func copyPowerState(dst, src *model.Disk) {
 	dst.NoOfflineReason = src.NoOfflineReason
 }
 
-func (c *Collector) collectAndPublish(ctx context.Context) ([]model.Disk, error) {
+func (c *Collector) collectAndPublish(ctx context.Context, deferStandby bool) ([]model.Disk, error) {
 	c.mu.RLock()
 	startPowerRevision := c.powerRevision
 	c.mu.RUnlock()
 
-	disks, err := c.collect(ctx)
+	disks, err := c.collect(ctx, deferStandby)
 	if err != nil {
 		return nil, err
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Re-sync persisted user notes under lock so concurrent SetNote edits
+	// cannot be overwritten by a slow scan finishing afterward.
+	for i := range disks {
+		disks[i].UserNote = c.hibernate.noteFor(&disks[i])
+	}
 	if c.powerRevision != startPowerRevision {
 		current := make(map[string]model.Disk, len(c.cached))
 		for i := range c.cached {
@@ -346,10 +362,11 @@ func (c *Collector) collectAndPublish(ctx context.Context) ([]model.Disk, error)
 	return cloneDisks(c.cached), nil
 }
 
-// collect builds a fresh inventory. Rotational disks are always power-probed
-// first (smartctl -n standby does not spin up a sleeping drive); only awake
-// disks get a full SMART read, keeping a refresh wake-free.
-func (c *Collector) collect(ctx context.Context) ([]model.Disk, error) {
+// collect builds a fresh inventory. When deferStandby is true, rotational
+// disks are power-probed first (smartctl -n standby -i -j does not spin up a
+// sleeping drive) and only awake disks get a full SMART read. When
+// deferStandby is false (explicit `cli scan`), all disks receive a full read.
+func (c *Collector) collect(ctx context.Context, deferStandby bool) ([]model.Disk, error) {
 	inv, err := c.enumDisks(ctx)
 	if err != nil {
 		return nil, err
@@ -370,7 +387,7 @@ func (c *Collector) collect(ctx context.Context) ([]model.Disk, error) {
 					return
 				}
 				d := c.baseDisk(inv.disks[i])
-				if d.Rotational {
+				if d.Rotational && deferStandby {
 					if d.Interface == model.IfUSB {
 						d.Bridge = c.resolveBridge(ctx, &d, lsusb)
 					}
@@ -418,6 +435,7 @@ func (c *Collector) collect(ctx context.Context) ([]model.Disk, error) {
 		}
 	}
 	if btrfsCount > 0 {
+		btrfsCache := newBtrfsStatsCache()
 		workerCount := min(2, btrfsCount)
 		for range workerCount {
 			btrfsWorkers.Add(1)
@@ -427,7 +445,7 @@ func (c *Collector) collect(ctx context.Context) ([]model.Disk, error) {
 					if ctx.Err() != nil {
 						return
 					}
-					c.fillBtrfsErrors(ctx, &disks[i])
+					c.fillBtrfsErrorsCached(ctx, &disks[i], btrfsCache)
 				}
 			}()
 		}
@@ -531,7 +549,7 @@ func (c *Collector) collect(ctx context.Context) ([]model.Disk, error) {
 		// record still says offline — so reconcile: only keep the offline
 		// flag when the kernel actually still reports offline.
 		if rec := c.hibernate.getByDisk(&disks[i]); rec != nil && rec.Offline {
-			if !offlineStates[i] {
+			if !offlineStates[i] && len(missingAutoMountPaths(rec, disks[i].VolumePaths)) == 0 {
 				// Reboot revived the drive: clear the stale offline flag so
 				// the panel shows it online (with a 深度下线 button again).
 				if err := c.hibernate.markOffline(stableKey(&disks[i]), false); err != nil {
@@ -543,12 +561,14 @@ func (c *Collector) collect(ctx context.Context) ([]model.Disk, error) {
 				computePowerCaps(&disks[i])
 				continue
 			}
-			disks[i].PowerState = "offline"
+			if offlineStates[i] {
+				disks[i].PowerState = "offline"
+			}
 			disks[i].Hibernated = true
 			disks[i].SmartDeferred = false
 			disks[i].OfflineAt = rec.OfflineAt
 			computePowerCaps(&disks[i])
-			continue // don't refresh recovery data for an offlined disk
+			continue // don't refresh recovery data for an offlined/pending-remount disk
 		}
 		persistErr := c.hibernate.upsertFromDisk(&disks[i])
 		if persistErr != nil {
@@ -583,15 +603,21 @@ func (c *Collector) sysfsOffline(ctx context.Context, id string) bool {
 }
 
 // mergeOfflinePlaceholders appends a stub disk for every hibernate record
-// still flagged offline whose disk is absent from the live inventory.
+// still flagged offline whose physical disk is absent from the live inventory.
 func (c *Collector) mergeOfflinePlaceholders(disks []model.Disk) []model.Disk {
-	live := map[string]bool{}
-	for _, d := range disks {
-		live[d.ID] = true
+	liveKeys := map[string]bool{}
+	liveIDs := map[string]bool{}
+	for i := range disks {
+		liveKeys[stableKey(&disks[i])] = true
+		liveIDs[disks[i].ID] = true
 	}
 	for _, rec := range c.hibernate.offlineRecords() {
-		if live[rec.ID] {
-			continue // came back online (e.g. after reboot); flag cleared on wake
+		key := stableKeyRec(&rec)
+		if liveKeys[key] {
+			continue // physical drive is present in live inventory
+		}
+		if rec.Serial == "" && rec.WWN == "" && liveIDs[rec.ID] {
+			continue // legacy record without stable id, kernel name already live
 		}
 		d := recordToDisk(rec)
 		computePowerCaps(&d)
@@ -656,16 +682,26 @@ func (c *Collector) enumDisks(ctx context.Context) (inventory, error) {
 	return inventory{disks: disks, roots: lo.BlockDevices}, nil
 }
 
-// sumFsUsage recursively sums fsused across a node and its children.
-func sumFsUsage(n lsblkNode) int64 {
-	var total int64
+// sumFsUsageAndSize recursively sums fsused and fssize across a node and its
+// children. Having fssize lets multi-disk RAID members compute their pool's
+// true usage percentage instead of overflowing 100% against a single drive.
+func sumFsUsageAndSize(n lsblkNode) (used int64, size int64, hasFs bool) {
 	if v, err := n.FsUsed.Int64(); err == nil {
-		total += v
+		used += v
+		hasFs = true
+		if sz, err2 := n.FsSize.Int64(); err2 == nil && sz > 0 {
+			size += sz
+		}
 	}
 	for _, ch := range n.Children {
-		total += sumFsUsage(ch)
+		cu, cs, chHas := sumFsUsageAndSize(ch)
+		used += cu
+		size += cs
+		if chHas {
+			hasFs = true
+		}
 	}
-	return total
+	return used, size, hasFs
 }
 
 // extractPartitions flattens the partition tree into Partition records (D).
@@ -726,9 +762,23 @@ func (c *Collector) baseDisk(n lsblkNode) model.Disk {
 		d.Capacity = sz
 	}
 	// Filesystem usage summed across mounted partitions of this disk.
-	d.UsedCapacity = sumFsUsage(n)
-	if d.Capacity > 0 && d.UsedCapacity > 0 {
-		d.UsagePercent = int(d.UsedCapacity * 100 / d.Capacity)
+	// On multi-disk RAID arrays the pool's fsused can exceed one member's raw
+	// capacity; use fssize as denominator in that case and always clamp <=100.
+	used, fsSize, hasFs := sumFsUsageAndSize(n)
+	d.UsedCapacity = used
+	if hasFs && d.Capacity > 0 && (d.UsedCapacity > 0 || fsSize > 0) {
+		denom := d.Capacity
+		if d.UsedCapacity > denom && fsSize > 0 {
+			denom = fsSize
+		}
+		pct := int(d.UsedCapacity * 100 / denom)
+		if pct > 100 {
+			pct = 100
+		}
+		if pct < 0 {
+			pct = 0
+		}
+		d.UsagePercent = pct
 	} else {
 		d.UsagePercent = -1
 	}
@@ -738,16 +788,10 @@ func (c *Collector) baseDisk(n lsblkNode) model.Disk {
 		d.Rotational = *n.Rota
 	}
 	// Type from transport + rotational hint; SMART refines later.
-	switch n.Tran {
+	switch strings.ToLower(n.Tran) {
 	case "nvme":
 		d.Type = model.TypeNVMe
-	case "sata", "ata", "":
-		if d.Rotational {
-			d.Type = model.TypeHDD
-		} else {
-			d.Type = model.TypeSSD
-		}
-	case "usb":
+	case "sata", "ata", "usb", "scsi", "sas", "":
 		if d.Rotational {
 			d.Type = model.TypeHDD
 		} else {
@@ -829,9 +873,11 @@ func (c *Collector) fillPowerState(ctx context.Context, d *model.Disk) {
 	c.probePowerState(ctx, d)
 }
 
-// probePowerState checks power before any full SMART command is issued. For a
-// USB bridge it tries the supported passthrough order and remembers the first
-// protocol that can report a state.
+// probePowerState checks power before any full SMART command is issued using
+// `smartctl -n standby -i -j` (an action flag like -i is required by real
+// smartmontools; -n standby aborts with exit 2 before touching the spindle
+// when the drive is sleeping). For a USB bridge it tries the supported
+// passthrough order and remembers the first protocol that can report a state.
 func (c *Collector) probePowerState(ctx context.Context, d *model.Disk) string {
 	var types []string
 	switch d.Interface {
@@ -848,7 +894,7 @@ func (c *Collector) probePowerState(ctx context.Context, d *model.Disk) string {
 	}
 
 	for _, dtype := range types {
-		args := []string{c.cfg.SmartctlPath, "-n", "standby"}
+		args := []string{c.cfg.SmartctlPath, "-n", "standby", "-i", "-j"}
 		if dtype != "" && dtype != "auto" {
 			args = append(args, "-d", dtype)
 		}
@@ -868,16 +914,92 @@ func (c *Collector) probePowerState(ctx context.Context, d *model.Disk) string {
 	return ""
 }
 
-// parsePowerState extracts the power state from `smartctl -n standby` output.
+// parsePowerState extracts the power state from `smartctl -n standby -i -j`
+// (JSON) or plain-text fallback output. Returns "active", "idle", "standby",
+// or "" when the power state could not be determined reliably.
 func parsePowerState(out string) string {
-	s := strings.ToLower(out)
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "{") {
+		var pj struct {
+			PowerMode string `json:"power_mode"`
+			ModelName string `json:"model_name"`
+			Serial    string `json:"serial_number"`
+			Smartctl  *struct {
+				ExitStatus int `json:"exit_status"`
+				Messages   []struct {
+					String string `json:"string"`
+				} `json:"messages"`
+			} `json:"smartctl"`
+			SmartSupport *struct {
+				Available bool `json:"available"`
+			} `json:"smart_support"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &pj); err == nil {
+			if pj.Smartctl != nil {
+				for _, m := range pj.Smartctl.Messages {
+					ms := strings.ToLower(m.String)
+					if strings.Contains(ms, "not implemented") || strings.Contains(ms, "ignoring -n") {
+						return ""
+					}
+					if st := parsePowerLine(ms); st != "" {
+						return st
+					}
+				}
+			}
+			if pj.PowerMode != "" {
+				if st := classifyPowerToken(pj.PowerMode); st != "" {
+					return st
+				}
+			}
+			if pj.Smartctl != nil && pj.Smartctl.ExitStatus == 2 {
+				return "standby"
+			}
+			// smartctl 7.0-7.2 omits power_mode when awake: if -n standby -i
+			// succeeded with exit_status==0 and returned device identity, the
+			// drive did not trigger the standby abort and is awake.
+			if (pj.Smartctl == nil || pj.Smartctl.ExitStatus == 0) &&
+				(pj.ModelName != "" || pj.Serial != "" || (pj.SmartSupport != nil && pj.SmartSupport.Available)) {
+				return "active"
+			}
+			return ""
+		}
+	}
+
+	// Plain-text fallback: only match explicit smartctl power-mode lines so
+	// model names or error messages cannot cause false positives.
+	for _, line := range strings.Split(trimmed, "\n") {
+		s := strings.ToLower(strings.TrimSpace(line))
+		if strings.Contains(s, "not implemented") || strings.Contains(s, "ignoring -n") {
+			return ""
+		}
+		if st := parsePowerLine(s); st != "" {
+			return st
+		}
+	}
+	return ""
+}
+
+func parsePowerLine(s string) string {
+	if !strings.Contains(s, "device is in ") &&
+		!strings.Contains(s, "power mode is") &&
+		!strings.Contains(s, "power mode was") {
+		return ""
+	}
+	return classifyPowerToken(s)
+}
+
+func classifyPowerToken(s string) string {
+	s = strings.ToLower(s)
 	switch {
-	case strings.Contains(s, "standby"):
+	case strings.Contains(s, "standby") || strings.Contains(s, "sleep"):
 		return "standby"
+	case strings.Contains(s, "active"):
+		return "active"
 	case strings.Contains(s, "idle"):
 		return "idle"
-	case strings.Contains(s, "active") || strings.Contains(s, "active_or_idle"):
-		return "active"
 	default:
 		return ""
 	}
@@ -987,20 +1109,33 @@ func (c *Collector) usbLink(d *model.Disk) *model.LinkInfo {
 	return li
 }
 
-// trySmartctl runs smartctl -a -j -d <dtype> dev and merges into d. Returns
-// true when SMART data was successfully parsed.
+// trySmartctl runs smartctl -x -j (falling back to -a -j when -x returns no
+// JSON) with -d <dtype> on dev and merges into d. Returns true when SMART data
+// was successfully parsed. Using -x unlocks Device Statistics, SCT temperature
+// history, SATA PHY counters, extended logs, and APM level on real smartctl 7.x.
 func (c *Collector) trySmartctl(ctx context.Context, d *model.Disk, dev, dtype string) bool {
-	args := []string{c.cfg.SmartctlPath, "-a", "-j"}
-	if dtype != "" && dtype != "auto" {
-		args = append(args, "-d", dtype)
+	runFlag := func(flag string) (string, bool) {
+		args := []string{c.cfg.SmartctlPath, flag, "-j"}
+		if dtype != "" && dtype != "auto" {
+			args = append(args, "-d", dtype)
+		}
+		args = append(args, dev)
+		out, _, err := c.run.Run(ctx, args...)
+		if err != nil && strings.TrimSpace(out) == "" {
+			return "", false
+		}
+		if !strings.Contains(out, "{") {
+			return "", false
+		}
+		return out, true
 	}
-	args = append(args, dev)
-	out, _, err := c.run.Run(ctx, args...)
-	if err != nil && strings.TrimSpace(out) == "" {
-		return false
-	}
-	if !strings.Contains(out, "{") {
-		return false
+
+	out, ok := runFlag("-x")
+	if !ok {
+		out, ok = runFlag("-a")
+		if !ok {
+			return false
+		}
 	}
 	// smartctl returns non-zero for various benign conditions (e.g. SMART
 	// disabled, some attributes failing) but still prints JSON. We accept the
@@ -1140,6 +1275,9 @@ func (c *Collector) resolveBridge(ctx context.Context, d *model.Disk, lsusb map[
 // Path: /sys/block/<name>/device is a symlink up the chain; the nearest USB
 // device ancestor carries idVendor/idProduct.
 func (c *Collector) usbIDs(ctx context.Context, name string) (string, string) {
+	if !powerIDRe.MatchString(name) {
+		return "", ""
+	}
 	base := "/sys/block/" + name + "/device"
 	// Walk up to 6 ancestors looking for idVendor/idProduct.
 	out, _, err := c.run.Run(ctx, "sh", "-c",

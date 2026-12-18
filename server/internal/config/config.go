@@ -150,7 +150,7 @@ func Load() Config {
 	if gwSocket == "" && os.Getenv("TRIM_APPDEST") != "" {
 		gwSocket = filepath.Join(dir, "app.sock")
 	}
-	gwPrefix := getenv("SMARTDISK_GATEWAY_PREFIX", "/app/smartdisk")
+	gwPrefix := getenv("SMARTDISK_GATEWAY_PREFIX", "/app/SmartDisk")
 	// Gateway serving is only active when explicitly requested. Local
 	// development can still opt into TCP with SMARTDISK_PORT or
 	// SMARTDISK_HTTP_ADDR.
@@ -163,7 +163,9 @@ func Load() Config {
 
 	dataDir := getenv("SMARTDISK_DATA_DIR", "")
 	if dataDir == "" {
-		if v := os.Getenv("TRIM_APPDATA"); v != "" {
+		if v := os.Getenv("TRIM_PKGVAR"); v != "" {
+			dataDir = v
+		} else if v := os.Getenv("TRIM_APPDATA"); v != "" {
 			dataDir = v
 		} else {
 			dataDir = filepath.Join(os.TempDir(), "smartdisk-data")

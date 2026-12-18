@@ -1,7 +1,7 @@
 # 磁盘高级管理 交接文档
 
 > 飞牛 fnOS 磁盘高级管理 · 交接给下一位开发者 / 维护者
-> 版本 v1.3.0（统一网关、安全鉴权与移动端启动兼容）
+> 版本 v1.4.0（全栈稳定性修复、界面交互升级与全新介绍页）
 
 > 仓库：<https://github.com/chanhuan1/Fn-SmartDisk> · 在线介绍页：<https://fn-smartdisk.pages.dev>
 
@@ -45,7 +45,7 @@
 
 | 项 | 状态 |
 |----|------|
-| 安装包 | `SmartDisk/SmartDisk.fpk`（x86-64，版本 1.3.0），可手动安装 |
+| 安装包 | `SmartDisk/SmartDisk.fpk`（x86-64，版本 1.4.0），可手动安装 |
 | 统一网关 | **已接入**（iframe 桌面窗口走 `/app/SmartDisk` → Unix Socket） |
 | 电源控制 | **已实现**（深度下线/唤醒 + 确认弹窗 + 阵列/系统盘保护 + SSE 实时步骤日志 + 操作日志面板），UI 截图验证通过 |
 | 单元/集成测试 | 全部通过（`smart`、`collector` 含 mock 端到端） |
@@ -53,8 +53,15 @@
 | 数据面 | A(自检/错误/设备统计) + D(分区) + E(链路) + 容量使用 + 中文化 全部落地 |
 | 真机联调 | **部分** —— iframe 网关已修通；解析器仍需真实盘数据进一步校准 |
 | 自带 smartctl/nvme 二进制 | **机制已就位，二进制未放** —— 见第 7 节 |
+| 在线介绍页 | **已重做**（`site/index.html` 单文件：Apple 式发布页节奏 + 可点击 4 盘位仿真面板），桌面 1440 / 手机 390 截图与交互验收通过 |
 
 **环境提醒（重要）：** 开发机为 macOS 27 (Tahoe)，Go 仍要求 1.24+。本次已通过 Homebrew 安装 Go 1.27.3，`go test -race`、`go vet` 和静态 Linux 交叉编译均使用该工具链验证。
+
+**跨平台复验（Windows）：** 用项目自带 Go 1.27.2 可完成 `linux/amd64` 全量交叉编译与 `smart` / `config` 单测；`collector` / `httpapi` 含 `syscall.Umask` 等 Unix 调用，完整 `go test -race` 需在 macOS / Linux 或 Linux 容器执行。
+
+### 1.4.0 变更（全栈稳定性修复与界面交互升级）
+
+后端、脚本与站点完成 23 项 bug 修复与加固（包括并发采集与电源状态机竞态修复、存储链多分支识别、SMART 解析边界修复、IPC/HTTP 鉴权与资源清理强化等）；前端落地 14 项 UI/UX 升级：总览页支持按状态筛选与多维排序并修正骨架屏高度；详情页增加区块快速跳转、型号/序列号/WWN 一键复制、触屏友好 SMART 说明、多分支树形存储链、温度区间高亮与刻度标注及无闪烁原地刷新；电源页补齐移动端卷与容量展示、禁用原因可见提示、日志清空二次确认及直达详情跳转；统一导航层级、按钮色系 Token 与键盘可访问性。站点介绍页同步重做为单文件产品发布页：以「让冷备盘真正停下来」为主线，采用暗 / 亮 / 灰交替的 Apple 式长页节奏（Hero → 普通待机对比 → 四步流程 → 保护规则 → Bento → 对比表 → 安装下载 → FAQ → 收尾 CTA），并在 Hero 内嵌可点击的 4 盘位 fnOS 仿真面板：sdb 冷备盘走完整「深度休眠 → 四步日志 → 已下线 → 唤醒」流程，sdc 必须勾选 RAID 降级与读写风险双重确认，sda 系统盘与 nvme0 SSD 禁用；全部 CSS / JS / SVG 内联，无外链资源，保留 teal 品牌色与 GitHub Release 下载统计。
 
 ### 1.3.0 变更（统一网关、安全鉴权与移动端启动）
 
@@ -70,7 +77,7 @@
 
 ### 1.2.0 能力基线
 
-面向用户的应用名称为「磁盘高级管理」，应用及安装包版本统一为 `1.3.0`。内部 `appname`、`desktop_applaunchname` 和 `/app/SmartDisk` 网关路径保持原值。
+面向用户的应用名称为「磁盘高级管理」，应用及安装包版本统一为 `1.4.0`。内部 `appname`、`desktop_applaunchname` 和 `/app/SmartDisk` 网关路径保持原值。
 
 版本内容整合了此前开发过程中的全部能力：全介质磁盘健康检测、SSD 剩余寿命与主控识别、完整中文 SMART、链路与 btrfs 错误、电源控制（深度下线/唤醒 + 独立的 `confirmRaid` 与 `confirmBusyIO` 确认语义）、界面体验优化、休眠盘安全采集与磁盘备注。该语义贯通本地模式、分离 IPC、HTTP/SSE 与前端确认弹窗，并有回归测试覆盖。
 
@@ -156,7 +163,7 @@
 │  ├─ shot.mjs / shot_scroll.mjs  无头 Chrome 截图脚本（CDP，验证 UI 用）
 │  ├─ set-secrets.mjs          一次性写入 Cloudflare Pages 部署所需 GitHub Secrets
 │  └─ bin/                     （空）放 linux/x86_64 静态 smartctl、nvme
-├─ site/                       Cloudflare Pages 在线介绍页（纯静态单页）
+├─ site/                       Cloudflare Pages 在线介绍页（site/index.html 单文件 + icon.png）
 ├─ .github/workflows/deploy.yml  push master 自动部署 Pages
 ├─ wrangler.jsonc              Cloudflare Pages 项目配置（fn-smartdisk）
 ├─ README.md                   项目说明
@@ -448,6 +455,19 @@ iframe 网关已修通，但**解析器面对的是千差万别的真实盘**，
 
 **UI 验证**：用 `tools/shot.mjs` / `tools/shot_scroll.mjs`（无头 Chrome CDP 截图）对着本地 mock 服务截图检查效果，参考第 5.2 节起服务方式。
 
+### 改介绍页（`site/index.html`）
+
+在线介绍页是**单文件**：`site/index.html` 内联全部 CSS、JS、SVG 图标，除 `icon.png` 外不依赖任何外链资源（无 CDN / 字体 / JS 库）；修改后由 Cloudflare Pages 直接部署，不需要构建。
+
+- 页面结构（锚点）：`#top` Hero（内含 `#demo` 仿真面板）→ `#why` 普通待机对比 → `#how` 四步与唤醒 → `#safety` 保护规则 → `#more` Bento → `#compare` 官方面板对比 → `#install` 安装与下载卡 → `#faq` 常见问题 → `.closing` 收尾 CTA。
+- 设计线索：暗色 `#070a0e` / 亮白 `#ffffff` / 浅灰 `#f5f5f7` 交替；品牌强调色沿用 teal `#44d0c7` 与 mint `#4fe0b0`；中文系统字体栈，命令与数据用系统等宽字体；配色/圆角等 token 在 `<style>` 顶部的 `:root`，响应式断点为 1000 / 820 / 560px。
+- 仿真面板：数据与步骤在页面底部第一段 `<script>` 的 `DISKS` / `state` / `runAction()` 中；当前演示 sdb（冷备 HDD）与 sdc（RAID 成员 + 正在读写），sda（系统盘）与 nvme0（SSD）为禁用示例。弹窗为固定视口覆盖层，支持 Esc 关闭、Tab 焦点圈定，打开时锁定背景滚动；支持 `prefers-reduced-motion`（直接显示 reveal 并缩短步骤延时）。改演示数据/文案时保持卡片 `data-id` 与 `DISKS` 键一致。
+- 交互细节：滚动 reveal 使用 `IntersectionObserver`（`.reveal` → `.in`，无 JS 时由 `<noscript>` 兜底直接显示）；导航 `.nav.scrolled` 玻璃效果由滚动事件切换。
+- 下载统计：`#release-download-total` / `#release-download-breakdown` 由页面底部第二段 `<script>` 调用 GitHub Releases API 并缓存 localStorage 15 分钟；请求失败时降级显示「下载统计暂不可用」，不影响页面其余部分。
+- 本地验收：对 `site/` 起静态服务（例如 `npx wrangler pages dev site`），按桌面 1440、手机 390 视口截图检查；交互必须实际点一遍 sdb 深度休眠→唤醒、sdc 双重确认、取消与重置演示，并检查无横向溢出、无 JS 报错、键盘 Tab / Esc 可用。
+
+> 说明：介绍页是**宣传、下载与新手安装指引**，不承载应用运行时逻辑；版本号、下载按钮与安装文案需与应用 `manifest`（当前 v1.4.0）保持同步。
+
 ---
 
 ## 10. 已知限制与路线图
@@ -505,9 +525,9 @@ iframe 网关已修通，但**解析器面对的是千差万别的真实盘**，
 
 ## 12. GitHub 仓库与在线介绍页部署
 
-**仓库结构**：GitHub 仓库根目录就是本工程根目录（`server/`、`web/`、`SmartDisk/`、`site/` 等），`SmartDisk.fpk` 与 `node_modules`、`dist` 等构建产物不入库。本地目录如需重新接入仓库：`git init` 后把 `origin` 指向 <https://github.com/chanhuan1/Fn-SmartDisk.git>，`git fetch origin master && git checkout -f -B master origin/master` 即可（会以远端为准覆盖工作区，注意先备份本地未提交改动）。
+**仓库结构**：GitHub 仓库根目录就是本工程根目录（`server/`、`web/`、`SmartDisk/`、`site/` 等）；`dist/`、`node_modules/` 等本地产物不入库，发布产物 `SmartDisk/SmartDisk.fpk` 随版本入库更新。本地目录如需重新接入仓库：`git init` 后把 `origin` 指向 <https://github.com/chanhuan1/Fn-SmartDisk.git>，`git fetch origin master && git checkout -f -B master origin/master` 即可（会以远端为准覆盖工作区，注意先备份本地未提交改动）。
 
-**在线介绍页**：`site/index.html` 是纯静态介绍页，部署在 Cloudflare Pages，域名 <https://fn-smartdisk.pages.dev>。它只是项目宣传/安装指引，与 fnOS 应用本体无运行时依赖；改介绍页只需改 `site/`，push 到 master 后自动上线。
+**在线介绍页**：`site/index.html` 是单文件纯静态产品介绍页（内联 CSS / JS / SVG，仅额外使用 `icon.png`），部署在 Cloudflare Pages，域名 <https://fn-smartdisk.pages.dev>。它只是项目宣传、下载与安装指引，与 fnOS 应用本体无运行时依赖。页面以「让冷备盘真正停下来」为主线，内嵌可交互的 4 盘位 fnOS 仿真面板；改介绍页只需改 `site/index.html`（详见第 9 节「改介绍页」），push 到 master 后自动上线。
 
 **自动部署**：`.github/workflows/deploy.yml` 在每次 push 到 `master`（或手动 workflow_dispatch）时，用 wrangler 执行 `wrangler pages deploy site --project-name fn-smartdisk --branch master`。所需 Secrets 有两个，`tools/set-secrets.mjs` 是一次性写入工具：
 

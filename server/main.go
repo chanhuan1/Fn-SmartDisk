@@ -81,7 +81,7 @@ func runCLI(args []string) int {
 		_ = enc.Encode(disks)
 		return 0
 	case "scan":
-		disks, err := c.Refresh(ctx)
+		disks, err := c.Scan(ctx)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
@@ -238,6 +238,7 @@ func serve(ctx context.Context, cfg config.Config, src httpapi.DiskSource) {
 	srv := &http.Server{
 		Handler:           httpapi.New(cfg, src, staticFS(), cfg.MockDir != "").Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -249,17 +250,13 @@ func serve(ctx context.Context, cfg config.Config, src httpapi.DiskSource) {
 
 	if cfg.GatewayEnabled() {
 		// Unified gateway: fnOS forwards /app/{prefix} to this Unix socket.
-		_ = os.Remove(cfg.GatewaySocket)
-		ln, err := net.Listen("unix", cfg.GatewaySocket)
-		if err != nil {
-			log.Fatalf("gateway listen: %v", err)
-		}
 		mode := cfg.GatewaySocketMode
 		if mode == 0 {
 			mode = 0o600
 		}
-		if err := os.Chmod(cfg.GatewaySocket, mode); err != nil {
-			log.Fatalf("gateway socket permissions: %v", err)
+		ln, err := collector.ListenUnixSecure(cfg.GatewaySocket, mode)
+		if err != nil {
+			log.Fatalf("gateway listen: %v", err)
 		}
 		log.Printf("web panel on gateway unix://%s prefix=%s (mode=%s mock=%v)",
 			cfg.GatewaySocket, cfg.GatewayPrefix, cfg.Mode, cfg.MockDir != "")

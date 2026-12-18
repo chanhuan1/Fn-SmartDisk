@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick } from "vue";
-import { api, type Summary } from "../api";
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
+import { api, type Summary, type PowerError } from "../api";
 import { IconPowerOff, IconWake, IconWarn } from "../icons";
 
 // Confirmation modal for the deep-offline / wake power actions. The parent
@@ -26,6 +26,20 @@ const ioAck = ref(false);
 // Live step log streamed from the backend while the op runs.
 const steps = ref<string[]>([]);
 const logBox = ref<HTMLElement | null>(null);
+
+let prevBodyOverflow = "";
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && !busy.value) emit("close");
+}
+onMounted(() => {
+  prevBodyOverflow = document.body.style.overflow;
+  document.body.style.overflow = "hidden";
+  window.addEventListener("keydown", onKeydown);
+});
+onUnmounted(() => {
+  document.body.style.overflow = prevBodyOverflow;
+  window.removeEventListener("keydown", onKeydown);
+});
 
 watch(
   () => [props.disk?.id, props.action],
@@ -86,9 +100,13 @@ async function run() {
     else res = await api.wakeStream(props.disk.id, pushStep);
     emit("done", true, res.message);
   } catch (e: any) {
-    const msg = e?.message || "操作失败";
-    // 正在读写：offer a force-offline confirmation instead of a hard error.
-    if (/正在读写|IO 计数/.test(msg) && props.action === "offline") {
+    const pe = e as PowerError | undefined;
+    const msg = pe?.message || "操作失败";
+    // 正在读写：prefer structured errKind from backend, fall back to text check.
+    const isBusyIO =
+      pe?.errKind === "disk_busy" ||
+      /正在读写|IO 计数|在途 IO/.test(msg);
+    if (isBusyIO && props.action === "offline") {
       ioBusy.value = true;
       error.value = null;
     } else {
@@ -103,13 +121,13 @@ async function run() {
 
 <template>
   <div class="pc-mask" @click.self="!busy && emit('close')">
-    <div class="pc-box" role="dialog" aria-modal="true">
+    <div class="pc-box" role="dialog" aria-modal="true" aria-labelledby="pc-title">
       <div class="pc-head">
         <span class="pc-ico" :class="meta.cls">
           <IconPowerOff v-if="meta.icon === 'off'" :size="18" />
           <IconWake v-else :size="18" />
         </span>
-        <div class="pc-title">{{ meta.title }}</div>
+        <div id="pc-title" class="pc-title">{{ meta.title }}</div>
         <button class="pc-x" :disabled="busy" @click="emit('close')" aria-label="关闭">×</button>
       </div>
 
@@ -157,21 +175,32 @@ async function run() {
         </template>
 
         <template v-else>
-          <p>写入内核 <code>running</code> + 重扫总线，等待盘体起旋后刷新数据。</p>
+          <p>写入内核 <code>running</code> + 重扫总线，等待盘体起旋并尝试恢复原挂载点后刷新数据。</p>
           <p class="muted">机械盘起旋约需 5-15 秒，期间请勿重复操作。</p>
           <div class="pc-warn">
             <span class="pc-wico"><IconWarn :size="15" /></span>
-            <div>唤醒后硬盘仅在内核层上线。<strong>要正常访问数据，还需到飞牛「硬盘设置 / 存储管理」里点击「挂载硬盘」</strong>，挂载对应存储空间后才能访问。</div>
+            <div>独立分区会尝试按 UUID 自动补挂载；<strong>若为飞牛 md/RAID 存储池且未自动回挂，请前往飞牛「硬盘设置 / 存储管理」点击「挂载硬盘」</strong>完成挂载。</div>
           </div>
         </template>
 
         <div v-if="error" class="pc-err">{{ error }}</div>
 
         <div v-if="busy || steps.length" ref="logBox" class="pc-log">
-          <div v-for="(s, i) in steps" :key="i" class="pc-logline">
-            <span class="pc-logck">✓</span>{{ s }}
+          <div
+            v-for="(s, i) in steps"
+            :key="i"
+            class="pc-logline"
+            :class="{
+              run: busy && i === steps.length - 1,
+              fail: !busy && !!error && i === steps.length - 1,
+            }"
+          >
+            <span v-if="busy && i === steps.length - 1" class="pc-spin2"></span>
+            <span v-else-if="!busy && !!error && i === steps.length - 1" class="pc-logerr">✗</span>
+            <span v-else class="pc-logck">✓</span>
+            {{ s }}
           </div>
-          <div v-if="busy" class="pc-logline run">
+          <div v-if="busy && !steps.length" class="pc-logline run">
             <span class="pc-spin2"></span>执行中…
           </div>
         </div>
@@ -181,7 +210,7 @@ async function run() {
         <button class="btn" :disabled="busy" @click="emit('close')">取消</button>
         <button
           class="btn"
-          :class="meta.cls === 'danger' ? 'danger' : 'primary'"
+          :class="meta.cls === 'danger' ? 'danger-solid' : 'mint'"
           :disabled="busy || (needRaid && !raidAck) || (ioBusy && !ioAck)"
           @click="run"
         >
@@ -196,23 +225,25 @@ async function run() {
 <style scoped>
 .pc-mask {
   position: fixed; inset: 0; z-index: 80;
-  background: rgba(5, 8, 12, .66); backdrop-filter: blur(3px);
-  display: grid; place-items: center; padding: 20px;
+  background: var(--mask-bg); backdrop-filter: blur(3px);
+  display: grid; place-items: center; padding: 16px;
 }
 .pc-box {
-  width: min(520px, 100%); background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  width: min(520px, 100%); max-height: min(90vh, 720px); max-height: min(90dvh, 720px);
+  display: flex; flex-direction: column;
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
   border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 24px 60px rgba(0,0,0,.5);
   overflow: hidden;
 }
-.pc-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line-soft); }
+.pc-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line-soft); }
 .pc-ico { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; flex: none; }
 .pc-ico.primary { color: var(--acc); background: rgba(63,193,212,.12); border: 1px solid rgba(63,193,212,.3); }
 .pc-ico.danger { color: var(--crit); background: rgba(236,91,82,.12); border: 1px solid rgba(236,91,82,.35); }
 .pc-title { font-size: 15px; font-weight: 800; letter-spacing: .2px; }
 .pc-x { margin-left: auto; background: none; border: none; color: var(--ink-3); font-size: 22px; line-height: 1; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
-.pc-x:hover { color: var(--ink); background: var(--panel-3); }
+.pc-x:hover:not(:disabled) { color: var(--ink); background: var(--panel-3); }
 .pc-x:disabled { opacity: .4; cursor: not-allowed; }
-.pc-body { padding: 16px; font-size: 13px; color: var(--ink-2); }
+.pc-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px; font-size: 13px; color: var(--ink-2); }
 .pc-body p { margin: 8px 0; }
 .pc-body code { font-family: var(--font-mono); background: var(--panel-3); padding: 1px 6px; border-radius: 5px; font-size: 12px; color: var(--acc); }
 .muted { color: var(--ink-3); }
@@ -238,11 +269,15 @@ async function run() {
 }
 .pc-logline { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
 .pc-logck { color: var(--good); font-weight: 700; flex: none; }
+.pc-logerr { color: var(--crit); font-weight: 700; flex: none; }
 .pc-logline.run { color: var(--acc); }
+.pc-logline.fail { color: var(--crit); }
 .pc-spin2 { width: 11px; height: 11px; border: 2px solid rgba(63,193,212,.25); border-top-color: var(--acc); border-radius: 50%; animation: pcrot .7s linear infinite; flex: none; }
-.pc-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--line-soft); }
-.btn.danger { background: var(--crit); border-color: var(--crit); color: #3d0a06; font-weight: 700; }
-.btn.danger:hover:not(:disabled) { background: #f2706a; }
+.pc-foot { flex: none; display: flex; justify-content: flex-end; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--line-soft); }
 .pc-spin { display: inline-block; width: 13px; height: 13px; border: 2px solid rgba(0,0,0,.25); border-top-color: currentColor; border-radius: 50%; animation: pcrot .7s linear infinite; vertical-align: -2px; }
 @keyframes pcrot { to { transform: rotate(360deg); } }
+@media (max-width: 480px) {
+  .pc-foot { flex-direction: column-reverse; }
+  .pc-foot .btn { justify-content: center; }
+}
 </style>

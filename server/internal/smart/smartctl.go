@@ -35,29 +35,35 @@ type smartctlJSON struct {
 		ID  int64 `json:"id"`
 	} `json:"eui64"`
 	NGUID string `json:"nguid"`
-	// Drive write cache / NCQ (from smartctl -i JSON where available).
+	// Drive write cache / NCQ / APM (from smartctl -x/-g JSON where available).
 	WriteCache *struct {
 		Size int64 `json:"size"`
 	} `json:"write_cache"`
-	NCQDepth     int `json:"ncq_depth"`
-	APMLevel     int `json:"apm_level"`
+	NCQDepth int `json:"ncq_depth"`
+	APMLevel int `json:"apm_level"`
+	ATAApm   *struct {
+		Enabled bool `json:"enabled"`
+		Level   int  `json:"level"`
+	} `json:"ata_apm"`
 	UserCapacity struct {
 		Blocks int64 `json:"blocks"`
 		Bytes  int64 `json:"bytes"`
 	} `json:"user_capacity"`
-	NVMeCapacity struct {
-		Bytes int64 `json:"bytes"`
-	} `json:"nvme_total_capacity"`
-	RotationRate int `json:"rotation_rate"` // 0 => SSD
+	NVMeCapacity flexBytes `json:"nvme_total_capacity"`
+	RotationRate int       `json:"rotation_rate"` // 0 => SSD
 	SmartSupport struct {
 		Available bool `json:"available"`
 		Enabled   bool `json:"enabled"`
 	} `json:"smart_support"`
-	SmartStatus struct {
+	SmartStatus *struct {
 		Passed bool `json:"passed"`
 	} `json:"smart_status"`
 	Temperature struct {
-		Current int `json:"current"`
+		Current     int  `json:"current"`
+		OpLimitMin  *int `json:"op_limit_min"`
+		OpLimitMax  *int `json:"op_limit_max"`
+		LifetimeMin *int `json:"lifetime_min"`
+		LifetimeMax *int `json:"lifetime_max"`
 	} `json:"temperature"`
 	PowerOnTime struct {
 		Hours int64 `json:"hours"`
@@ -118,41 +124,49 @@ type smartctlJSON struct {
 	} `json:"interface_speed"`
 
 	ATASelfTestLog *struct {
-		Table []struct {
-			Type struct {
-				Value  int    `json:"value"`
-				String string `json:"string"`
-			} `json:"type"`
-			Status struct {
-				Value  int    `json:"value"`
-				String string `json:"string"`
-				Passed *bool  `json:"passed"`
-			} `json:"status"`
-			LifetimeHours int64  `json:"lifetime_hours"`
-			LBAFirstErr   *int64 `json:"lba_of_first_error"`
-		} `json:"table"`
+		Standard *struct {
+			Table []ataSelfTestRow `json:"table"`
+		} `json:"standard"`
+		Extended *struct {
+			Table []ataSelfTestRow `json:"table"`
+		} `json:"extended"`
+		Table []ataSelfTestRow `json:"table"`
 	} `json:"ata_smart_self_test_log"`
 
 	ATAErrorLog *struct {
-		Table []struct {
-			ErrorNumber   int    `json:"error_number"`
-			LifetimeHours int64  `json:"lifetime_hours"`
-			Description   string `json:"description"`
-		} `json:"table"`
+		Summary *struct {
+			Table []ataErrorRow `json:"table"`
+		} `json:"summary"`
+		Extended *struct {
+			Table []ataErrorRow `json:"table"`
+		} `json:"extended"`
+		Table []ataErrorRow `json:"table"`
 	} `json:"ata_smart_error_log"`
 
 	DeviceStatistics *struct {
 		Pages []struct {
 			Name  string `json:"name"`
 			Table []struct {
-				Name  string `json:"name"`
-				Value int64  `json:"value"`
-				Flags int    `json:"flags"`
+				Name  string       `json:"name"`
+				Value int64        `json:"value"`
+				Flags devStatFlags `json:"flags"`
 			} `json:"table"`
 		} `json:"pages"`
 	} `json:"ata_device_statistics"`
 
-	// SCT temperature history.
+	// SCT temperature history: real smartctl -x -j exposes ata_sct_status
+	// and temperature.lifetime_min/max; scttemp is kept for fixture compat.
+	ATASCTStatus *struct {
+		Temperature *struct {
+			Current         int    `json:"current"`
+			LifetimeMin     *int   `json:"lifetime_min"`
+			LifetimeMax     *int   `json:"lifetime_max"`
+			Min             *int   `json:"min"`
+			Max             *int   `json:"max"`
+			OverLimitCount  *int64 `json:"over_limit_count"`
+			UnderLimitCount *int64 `json:"under_limit_count"`
+		} `json:"temperature"`
+	} `json:"ata_sct_status"`
 	SCTTemp *struct {
 		Current         int   `json:"current"`
 		Max             int   `json:"max"`
@@ -161,14 +175,125 @@ type smartctlJSON struct {
 		UnderLimitCount int64 `json:"under_limit_count"`
 	} `json:"scttemp"`
 
-	// SATA PHY event counters (smartctl -l sataphy -j merged into -a on 7.x).
-	ATAPHYLog *struct {
-		Table []struct {
-			ID    int    `json:"id"`
-			Name  string `json:"name"`
-			Value int64  `json:"value"`
-		} `json:"table"`
-	} `json:"ata_sata_phy_event_counters"`
+	// SATA PHY event counters: real smartctl -x -j uses sata_phy_event_counters;
+	// ata_sata_phy_event_counters is accepted as a legacy/fixture alias.
+	SATAPHYLog *ataPHYTable `json:"sata_phy_event_counters"`
+	ATAPHYLog  *ataPHYTable `json:"ata_sata_phy_event_counters"`
+}
+
+type ataSelfTestRow struct {
+	Type struct {
+		Value  int    `json:"value"`
+		String string `json:"string"`
+	} `json:"type"`
+	Status struct {
+		Value  int    `json:"value"`
+		String string `json:"string"`
+		Passed *bool  `json:"passed"`
+	} `json:"status"`
+	LifetimeHours int64      `json:"lifetime_hours"`
+	LBAFirstErr   *flexInt64 `json:"lba_of_first_error"`
+}
+
+type ataErrorRow struct {
+	ErrorNumber      int    `json:"error_number"`
+	LifetimeHours    int64  `json:"lifetime_hours"`
+	Description      string `json:"description"`
+	ErrorDescription string `json:"error_description"`
+}
+
+type ataPHYTable struct {
+	Table []struct {
+		ID    int    `json:"id"`
+		Name  string `json:"name"`
+		Value int64  `json:"value"`
+	} `json:"table"`
+}
+
+// flexBytes decodes a byte count that smartctl may emit either as a raw
+// integer (real smartctl 7.x nvme_total_capacity), numeric string, or an
+// object {"bytes": N}.
+type flexBytes int64
+
+func (f *flexBytes) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*f = 0
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil {
+		*f = flexBytes(n)
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64); err == nil {
+			*f = flexBytes(v)
+			return nil
+		}
+		return nil
+	}
+	var obj struct {
+		Bytes int64 `json:"bytes"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		*f = flexBytes(obj.Bytes)
+		return nil
+	}
+	return nil
+}
+
+// flexInt64 decodes an integer or numeric string cleanly without failing the
+// whole smartctl payload on unexpected representations.
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*f = 0
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil {
+		*f = flexInt64(n)
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(str), 0, 64); err == nil {
+			*f = flexInt64(v)
+		}
+	}
+	return nil
+}
+
+// devStatFlags decodes ata_device_statistics.pages[].table[].flags, which is a
+// structured object in real smartctl 7.x JSON and an integer bitmask in older
+// or hand-crafted fixtures.
+type devStatFlags struct {
+	Flagged bool
+}
+
+func (f *devStatFlags) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(data, &n); err == nil {
+		f.Flagged = n&0x1 != 0
+		return nil
+	}
+	var obj struct {
+		Value                 int  `json:"value"`
+		MonitoredConditionMet bool `json:"monitored_condition_met"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		f.Flagged = obj.MonitoredConditionMet
+		return nil
+	}
+	return nil
 }
 
 // ParseSmartctl converts smartctl -a -j output into a partially-filled Disk.
@@ -191,13 +316,17 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 	}
 	if j.UserCapacity.Bytes > 0 {
 		d.Capacity = j.UserCapacity.Bytes
-	} else if j.NVMeCapacity.Bytes > 0 {
-		d.Capacity = j.NVMeCapacity.Bytes
+	} else if int64(j.NVMeCapacity) > 0 {
+		d.Capacity = int64(j.NVMeCapacity)
 	}
 
 	d.SmartSupported = j.SmartSupport.Available
 	d.SmartEnabled = j.SmartSupport.Enabled
-	d.SmartOK = j.SmartStatus.Passed
+	if j.SmartStatus != nil {
+		d.SmartOK = j.SmartStatus.Passed
+	} else {
+		d.SmartOK = false
+	}
 	// Treat SMART as available only when smartctl reports the support flag or
 	// a usable health payload (NVMe log / ATA attribute table). A bare error
 	// JSON from a failed probe must not be mistaken for readable SMART data.
@@ -232,7 +361,11 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 
 	// ATA attribute table
 	if t := j.ATASmartAttributes; t != nil {
-		vendor := vendorOf(j.ModelName)
+		modelName := j.ModelName
+		if modelName == "" {
+			modelName = d.Model
+		}
+		vendor := vendorOf(modelName)
 		d.Vendor = string(vendor)
 		d.Attrs = make([]model.SmartAttr, 0, len(t.Table))
 		for _, a := range t.Table {
@@ -262,7 +395,7 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 				RawValue:   a.Raw.Value,
 			})
 		}
-		d.PercentUsed, d.PercentLifeRemain, d.TotalBytesWritten, d.WriteSource = deriveATALife(d.Attrs, vendorOf(d.Model))
+		d.PercentUsed, d.PercentLifeRemain, d.TotalBytesWritten, d.WriteSource = deriveATALife(d.Attrs, vendor)
 		// Vendor-aware life estimate. deriveVendorLife intentionally overrides
 		// the generic deriveATALife result with the more authoritative
 		// vendor-specific source (attr231/169/Samsung-TBW) when available, and
@@ -342,9 +475,11 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 	}
 	if j.APMLevel > 0 {
 		d.APMLevel = j.APMLevel
+	} else if j.ATAApm != nil && j.ATAApm.Enabled && j.ATAApm.Level > 0 {
+		d.APMLevel = j.ATAApm.Level
 	}
 
-	// SCT temperature history.
+	// SCT temperature history (real smartctl -x -j or legacy scttemp).
 	if t := j.SCTTemp; t != nil {
 		d.TempHistory = &model.TempHistory{
 			Current:      t.Current,
@@ -353,11 +488,62 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 			OverTempMin:  t.OverLimitCount,
 			UnderTempMin: t.UnderLimitCount,
 		}
+	} else if j.ATASCTStatus != nil && j.ATASCTStatus.Temperature != nil {
+		st := j.ATASCTStatus.Temperature
+		th := &model.TempHistory{
+			Current:      st.Current,
+			Max:          -1,
+			Min:          -1,
+			OverTempMin:  -1,
+			UnderTempMin: -1,
+		}
+		if st.LifetimeMax != nil {
+			th.Max = *st.LifetimeMax
+		} else if st.Max != nil {
+			th.Max = *st.Max
+		}
+		if st.LifetimeMin != nil {
+			th.Min = *st.LifetimeMin
+		} else if st.Min != nil {
+			th.Min = *st.Min
+		}
+		if st.OverLimitCount != nil {
+			th.OverTempMin = *st.OverLimitCount
+		}
+		if st.UnderLimitCount != nil {
+			th.UnderTempMin = *st.UnderLimitCount
+		}
+		if th.Current == 0 && j.Temperature.Current > 0 {
+			th.Current = j.Temperature.Current
+		}
+		if th.Max > 0 || th.Min > 0 || th.Current > 0 {
+			d.TempHistory = th
+		}
+	} else if j.Temperature.LifetimeMin != nil || j.Temperature.LifetimeMax != nil {
+		th := &model.TempHistory{
+			Current:      j.Temperature.Current,
+			Max:          -1,
+			Min:          -1,
+			OverTempMin:  -1,
+			UnderTempMin: -1,
+		}
+		if j.Temperature.LifetimeMax != nil {
+			th.Max = *j.Temperature.LifetimeMax
+		}
+		if j.Temperature.LifetimeMin != nil {
+			th.Min = *j.Temperature.LifetimeMin
+		}
+		d.TempHistory = th
 	}
 
-	// SATA PHY link error counters.
-	if ph := j.ATAPHYLog; ph != nil {
-		for _, e := range ph.Table {
+	// SATA PHY link error counters (real smartctl -x -j uses
+	// sata_phy_event_counters; fall back to legacy ata_sata_phy_event_counters).
+	phy := j.SATAPHYLog
+	if phy == nil || len(phy.Table) == 0 {
+		phy = j.ATAPHYLog
+	}
+	if phy != nil {
+		for _, e := range phy.Table {
 			d.SATAPhy = append(d.SATAPhy, model.SATAPhyEvent{
 				Name:  e.Name,
 				Cn:    phyEventCn(e.Name),
@@ -396,9 +582,19 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 		}
 	}
 
-	// A: self-test log (latest first as reported).
+	// A: self-test log (latest first as reported). Real smartctl 7.x nests
+	// entries under standard.table or extended.table.
 	if st := j.ATASelfTestLog; st != nil {
-		for _, e := range st.Table {
+		var rows []ataSelfTestRow
+		switch {
+		case st.Extended != nil && len(st.Extended.Table) > 0:
+			rows = st.Extended.Table
+		case st.Standard != nil && len(st.Standard.Table) > 0:
+			rows = st.Standard.Table
+		default:
+			rows = st.Table
+		}
+		for _, e := range rows {
 			typeCn := SelfTestTypeCn(e.Type.String)
 			statusCn, passed := SelfTestStatusCn(e.Status.String)
 			// smartctl's own passed flag takes precedence when present.
@@ -414,19 +610,33 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 				LifetimeH: e.LifetimeHours,
 			}
 			if e.LBAFirstErr != nil {
-				entry.LBAFirstErr = formatInt64(*e.LBAFirstErr)
+				entry.LBAFirstErr = formatInt64(int64(*e.LBAFirstErr))
 			}
 			d.SelfTests = append(d.SelfTests, entry)
 		}
 	}
 
-	// A: ATA error log.
+	// A: ATA error log. Real smartctl 7.x nests entries under summary.table
+	// or extended.table.
 	if el := j.ATAErrorLog; el != nil {
-		for _, e := range el.Table {
+		var rows []ataErrorRow
+		switch {
+		case el.Extended != nil && len(el.Extended.Table) > 0:
+			rows = el.Extended.Table
+		case el.Summary != nil && len(el.Summary.Table) > 0:
+			rows = el.Summary.Table
+		default:
+			rows = el.Table
+		}
+		for _, e := range rows {
+			desc := e.Description
+			if desc == "" {
+				desc = e.ErrorDescription
+			}
 			d.ATAErrorLog = append(d.ATAErrorLog, model.ATAErrorEntry{
 				ErrorNum:    e.ErrorNumber,
 				LifetimeH:   e.LifetimeHours,
-				Description: e.Description,
+				Description: desc,
 			})
 		}
 	}
@@ -440,7 +650,7 @@ func ParseSmartctl(data []byte, d *model.Disk) error {
 					Name:    name,
 					Cn:      DevStatCn(name),
 					Value:   formatInt64(row.Value),
-					Flagged: row.Flags&0x1 != 0,
+					Flagged: row.Flags.Flagged,
 				})
 			}
 		}
@@ -498,6 +708,25 @@ func writeUnitBytes(vendor VendorKind, id int) int64 {
 	return 512 // LBA sectors (default)
 }
 
+// normalizedLifeRemain extracts remaining life percentage (0-100) from an
+// ATA SMART attribute whose normalized Value tracks remaining health (100 -> 0).
+// Falls back to RawValue only when normalized Value is absent (0) and the raw
+// value is in 1..100, or returns 0 if the attribute explicitly failed.
+func normalizedLifeRemain(a model.SmartAttr) (int, bool) {
+	if a.Value > 0 && a.Value <= 100 {
+		return a.Value, true
+	}
+	if a.Value == 0 {
+		if a.WhenFailed != "" && a.WhenFailed != "-" {
+			return 0, true
+		}
+		if a.RawValue > 0 && a.RawValue <= 100 {
+			return int(a.RawValue), true
+		}
+	}
+	return 0, false
+}
+
 // deriveATALife extracts SSD life / wear metrics from vendor ATA attributes.
 // Attribute IDs and write units vary by vendor; we check the common ones.
 func deriveATALife(attrs []model.SmartAttr, vendor VendorKind) (percentUsed, lifeRemain int, bytesWritten int64, writeSource string) {
@@ -505,19 +734,36 @@ func deriveATALife(attrs []model.SmartAttr, vendor VendorKind) (percentUsed, lif
 	for _, a := range attrs {
 		name := strings.ToLower(a.Name)
 		switch a.ID {
-		case 231: // Life_Left (Crucial/Samsung) or Temperature on some; check name
+		case 231: // Life_Left (Crucial/Intel/Kingston/Phison) or Temperature on some; check name
 			if strings.Contains(name, "life") || strings.Contains(name, "ssd_life") {
-				lifeRemain = clamp100(a.RawValueToInt())
+				if rem, ok := normalizedLifeRemain(a); ok {
+					lifeRemain = clamp100(rem)
+				}
 			}
-		case 202: // Percent_Lifetime_Used / Remaining
+		case 202: // Percent_Lifetime_Remain (Crucial: Value=remain, Raw=used) / Percent_Lifetime_Used
+			if vendor == VendorSamsung {
+				// Samsung ID 202 is SSD mode status, not wear/life.
+				break
+			}
 			if strings.Contains(name, "remain") {
-				lifeRemain = clamp100(a.RawValueToInt())
-			} else {
-				percentUsed = clamp100(a.RawValueToInt())
+				if a.Value > 0 && a.Value <= 100 {
+					lifeRemain = clamp100(a.Value)
+				} else if a.RawValue >= 0 && a.RawValue <= 100 {
+					// Crucial/Micron raw is percentage used (0..100).
+					percentUsed = clamp100(a.RawValueToInt())
+				}
+			} else if strings.Contains(name, "life") || strings.Contains(name, "used") || strings.Contains(name, "wear") {
+				if a.RawValue >= 0 && a.RawValue <= 100 {
+					percentUsed = clamp100(a.RawValueToInt())
+				} else if a.Value > 0 && a.Value <= 100 {
+					lifeRemain = clamp100(a.Value)
+				}
 			}
-		case 177: // Wear_Leveling_Count (Samsung) raw ~ used count
-			if percentUsed < 0 {
-				percentUsed = clamp100(a.RawValueToInt())
+		case 177: // Wear_Leveling_Count (Samsung): Value=remaining %, Raw=average P/E cycles
+			if lifeRemain < 0 && percentUsed < 0 && (vendor == VendorSamsung || strings.Contains(name, "wear")) {
+				if a.Value > 0 && a.Value <= 100 {
+					lifeRemain = clamp100(a.Value)
+				}
 			}
 		case 241: // Total_LBAs_Written
 			bytesWritten = a.RawValue * writeUnitBytes(vendor, a.ID)
@@ -531,10 +777,14 @@ func deriveATALife(attrs []model.SmartAttr, vendor VendorKind) (percentUsed, lif
 			}
 		}
 		if strings.Contains(name, "percent_life_remaining") || strings.Contains(name, "ssd_life_left") {
-			lifeRemain = clamp100(a.RawValueToInt())
+			if rem, ok := normalizedLifeRemain(a); ok {
+				lifeRemain = clamp100(rem)
+			}
 		}
 		if strings.Contains(name, "percent_lifetime_used") || strings.Contains(name, "wear_range") {
-			percentUsed = clamp100(a.RawValueToInt())
+			if a.RawValue >= 0 && a.RawValue <= 100 {
+				percentUsed = clamp100(a.RawValueToInt())
+			}
 		}
 	}
 	// Reconcile: if we only have one of used/remain, derive the other.

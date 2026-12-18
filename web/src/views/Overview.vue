@@ -1,7 +1,13 @@
+<script lang="ts">
+// Remember when the user chose "只看基础信息" during this session so switching
+// tabs back to Overview does not re-open the modal every time.
+let dismissedDeferredKey = "";
+</script>
+
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import {
-  api, fmtBytes, fmtAgo, fmtTimeHMS, tempColorOf,
+  api, fmtBytes, fmtAgo, fmtTimeHMS, tempColorOf, sortDisks,
   type Overview, type Summary, type HealthGrade,
 } from "../api";
 import HealthBadge from "../components/HealthBadge.vue";
@@ -10,7 +16,7 @@ import PowerBadge from "../components/PowerBadge.vue";
 import SkeletonCards from "../components/SkeletonCards.vue";
 import SmartReadConfirm from "../components/SmartReadConfirm.vue";
 import {
-  IconDisk, IconRefresh, IconWarn, IconCheck,
+  IconDisk, IconRefresh, IconWarn, IconCheck, IconMoon,
 } from "../icons";
 
 const emit = defineEmits<{ (e: "open", id: string): void }>();
@@ -23,19 +29,32 @@ const confirmSmartRead = ref(false);
 const smartReadBusy = ref(false);
 const smartReadProgress = ref("");
 const smartReadError = ref("");
-const refreshAfterSmartSkip = ref(false);
 const now = ref(Math.floor(Date.now() / 1000));
 let ageTimer = 0;
 
+function deferredKeyOf(list: Summary[]): string {
+  return list
+    .filter((disk) => disk.smartDeferred)
+    .map((disk) => disk.id)
+    .sort()
+    .join(",");
+}
+
 async function load(isRefresh = false) {
+  if (isRefresh && (refreshing.value || loading.value)) return;
   if (isRefresh) refreshing.value = true;
   else loading.value = true;
   fetchError.value = null;
   try {
-    // 首次进入读缓存（不唤醒休眠盘）；点刷新才强制重新采集（可能唤醒）。
+    // 首次进入读缓存；点击刷新重采在线盘并对机械盘做无唤醒探测（不唤醒休眠盘）。
     data.value = isRefresh ? await api.refresh() : await api.overview();
-    if (isRefresh) confirmSmartRead.value = false;
-    else if (data.value.disks.some((disk) => disk.smartDeferred)) confirmSmartRead.value = true;
+    const dKey = deferredKeyOf(data.value.disks ?? []);
+    if (isRefresh || !dKey) {
+      confirmSmartRead.value = false;
+      if (!dKey) dismissedDeferredKey = "";
+    } else if (dKey !== dismissedDeferredKey) {
+      confirmSmartRead.value = true;
+    }
   } catch (e: any) {
     fetchError.value = e?.message || "无法连接后端服务";
   } finally {
@@ -49,26 +68,42 @@ onMounted(() => {
 });
 onUnmounted(() => window.clearInterval(ageTimer));
 
-// Sort disks by volume number (vol1, vol2, ...); disks without a volume go last.
-function volKey(d: Summary): number {
-  const vols = d.volumePaths ?? [];
-  let best = Number.MAX_SAFE_INTEGER;
-  for (const v of vols) {
-    const m = v.match(/\/vol(\d+)/);
-    if (m) best = Math.min(best, parseInt(m[1], 10));
-  }
-  return best;
-}
+const disks = computed<Summary[]>(() => sortDisks(data.value?.disks ?? []));
 
-const disks = computed<Summary[]>(() => {
-  const list = (data.value?.disks ?? []).slice();
-  list.sort((a, b) => {
-    const ka = volKey(a);
-    const kb = volKey(b);
-    if (ka !== kb) return ka - kb;
-    return a.id.localeCompare(b.id, undefined, { numeric: true });
+type FilterMode = "all" | "healthy" | "attention" | "sleep";
+type SortMode = "volume" | "temp" | "health" | "capacity";
+const filterMode = ref<FilterMode>("all");
+const sortMode = ref<SortMode>("volume");
+
+const healthRank: Record<HealthGrade, number> = {
+  "危": 0,
+  "警": 1,
+  "良": 2,
+  "优": 3,
+  "未知": 4,
+};
+
+const isSleepingOrOff = (d: Summary) =>
+  !!d.hibernated || d.powerState === "offline" || d.powerState === "standby" || d.smartDeferred;
+
+const filteredDisks = computed<Summary[]>(() => {
+  let list = disks.value;
+  if (filterMode.value === "healthy") {
+    list = list.filter((d) => d.health === "优" || d.health === "良");
+  } else if (filterMode.value === "attention") {
+    list = list.filter((d) => d.health === "警" || d.health === "危");
+  } else if (filterMode.value === "sleep") {
+    list = list.filter(isSleepingOrOff);
+  }
+  if (sortMode.value === "volume") return list;
+  const sorted = list.slice();
+  sorted.sort((a, b) => {
+    if (sortMode.value === "temp") return (b.temperatureC || -1) - (a.temperatureC || -1);
+    if (sortMode.value === "health") return (healthRank[a.health] ?? 9) - (healthRank[b.health] ?? 9);
+    if (sortMode.value === "capacity") return (b.capacity || 0) - (a.capacity || 0);
+    return 0;
   });
-  return list;
+  return sorted;
 });
 
 const stats = computed(() => {
@@ -76,14 +111,20 @@ const stats = computed(() => {
   const total = list.length;
   const healthy = list.filter((d) => d.health === "优" || d.health === "良").length;
   const attention = list.filter((d) => d.health === "警" || d.health === "危").length;
+  const sleeping = list.filter(isSleepingOrOff).length;
   const totalCap = list.reduce((s, d) => s + (d.capacity || 0), 0);
-  const totalUsed = list.reduce((s, d) => s + (d.usedCapacity || 0), 0);
-  return { total, healthy, attention, totalCap, totalUsed };
+  // Prefer backend deduplicated totalUsed so shared RAID/LVM volumes are not
+  // counted once per member disk.
+  const totalUsed =
+    typeof data.value?.totalUsed === "number"
+      ? data.value.totalUsed
+      : list.reduce((s, d) => s + (d.usedCapacity || 0), 0);
+  return { total, healthy, attention, sleeping, totalCap, totalUsed };
 });
 
 const generatedRel = computed(() => {
   if (!data.value?.generated) return "";
-  return fmtAgo(data.value.generated);
+  return fmtAgo(data.value.generated, now.value);
 });
 const generatedAbs = computed(() => {
   if (!data.value?.generated) return "";
@@ -131,22 +172,14 @@ async function saveNote(d: Summary) {
 }
 
 function requestRefresh() {
-  if (deferredDisks.value.length) {
-    smartReadError.value = "";
-    refreshAfterSmartSkip.value = true;
-    confirmSmartRead.value = true;
-    return;
-  }
-  refreshAfterSmartSkip.value = false;
+  // POST /api/disks/refresh is wake-free: it refreshes all awake disks and
+  // probes rotational drives with smartctl -n standby without spinning them up.
   void load(true);
 }
 
 function skipSmartRead() {
   confirmSmartRead.value = false;
-  if (refreshAfterSmartSkip.value) {
-    refreshAfterSmartSkip.value = false;
-    void load(true);
-  }
+  dismissedDeferredKey = deferredKeyOf(data.value?.disks ?? []);
 }
 
 async function readDeferredDisks() {
@@ -165,7 +198,7 @@ async function readDeferredDisks() {
       await api.refreshDisk(target.id);
       data.value = await api.overview();
     }
-    refreshAfterSmartSkip.value = false;
+    dismissedDeferredKey = "";
     confirmSmartRead.value = false;
   } catch (e: any) {
     smartReadError.value = e?.message || "读取 SMART 失败，可重试或先查看基础信息";
@@ -234,26 +267,21 @@ const capColor = computed(() => {
 
 <template>
   <div>
-    <div class="topbar">
-      <div class="brand">
-        <div class="brand-logo"><IconDisk :size="20" /></div>
-        <div>
-          <div class="brand-name">磁盘高级管理</div>
-          <div class="brand-sub">飞牛 fnOS 磁盘工具</div>
-        </div>
+    <div class="ov-bar">
+      <div class="ov-meta">
+        <span v-if="generatedAbs" class="gen-time" :class="{ stale }" :title="'上次采集时间 ' + generatedAbs">
+          上次采集 {{ generatedRel }} · {{ generatedAbs }}
+        </span>
+        <span v-if="stale" class="stale-label">数据已超过 24 小时</span>
       </div>
-      <div class="spacer"></div>
-      <span v-if="generatedAbs" class="gen-time" :class="{ stale }" :title="'上次采集时间 ' + generatedAbs">
-        {{ generatedRel }} · {{ generatedAbs }}
-      </span>
-      <span v-if="stale" class="stale-label">数据已超过 24 小时</span>
       <button
-        class="btn"
-        :disabled="refreshing"
-        :title="deferredDisks.length ? '先确认是否读取休眠盘 SMART' : '重新采集全部磁盘（可能唤醒休眠中的机械盘）'"
+        type="button"
+        class="btn sm"
+        :disabled="refreshing || loading"
+        title="重新采集在线磁盘并探测休眠状态（不会唤醒休眠中的机械盘）"
         @click="requestRefresh"
       >
-        <IconRefresh :size="15" /> {{ refreshing ? "刷新中" : "刷新" }}
+        <IconRefresh :size="14" :class="{ spin: refreshing }" /> {{ refreshing ? "刷新中…" : "刷新" }}
       </button>
     </div>
 
@@ -291,57 +319,126 @@ const capColor = computed(() => {
     </div>
 
     <template v-else>
-      <div class="stat-strip">
-        <span class="chip total" title="检测到的物理磁盘数量">
-          <IconDisk :size="13" /> 共 <b>{{ stats.total }}</b> 块磁盘
-        </span>
-        <span class="chip ok" title="健康评级为优/良的磁盘数量">
-          <IconCheck :size="13" /> <b>{{ stats.healthy }}</b> 块正常
-        </span>
-        <span class="chip warn" :class="{ zero: !stats.attention }" title="健康评级为警/危的磁盘数量">
-          <IconWarn :size="13" /> <b>{{ stats.attention }}</b> 块需关注
-        </span>
+      <div class="stat-strip" role="toolbar" aria-label="按健康和电源状态筛选磁盘">
+        <button
+          type="button"
+          class="chip-btn total"
+          :class="{ active: filterMode === 'all' }"
+          :aria-pressed="filterMode === 'all'"
+          title="显示全部检测到的物理磁盘"
+          @click="filterMode = 'all'"
+        >
+          <IconDisk :size="13" /> 全部 <b>{{ stats.total }}</b>
+        </button>
+        <button
+          type="button"
+          class="chip-btn ok"
+          :class="{ active: filterMode === 'healthy' }"
+          :aria-pressed="filterMode === 'healthy'"
+          title="筛选健康评级为优/良的磁盘"
+          @click="filterMode = filterMode === 'healthy' ? 'all' : 'healthy'"
+        >
+          <IconCheck :size="13" /> 正常 <b>{{ stats.healthy }}</b>
+        </button>
+        <button
+          type="button"
+          class="chip-btn warn"
+          :class="{ zero: !stats.attention, active: filterMode === 'attention' }"
+          :aria-pressed="filterMode === 'attention'"
+          title="筛选健康评级为警/危的磁盘"
+          @click="filterMode = filterMode === 'attention' ? 'all' : 'attention'"
+        >
+          <IconWarn :size="13" /> 需关注 <b>{{ stats.attention }}</b>
+        </button>
+        <button
+          v-if="stats.sleeping > 0 || filterMode === 'sleep'"
+          type="button"
+          class="chip-btn sleep"
+          :class="{ active: filterMode === 'sleep' }"
+          :aria-pressed="filterMode === 'sleep'"
+          title="筛选休眠、已下线或待读取 SMART 的磁盘"
+          @click="filterMode = filterMode === 'sleep' ? 'all' : 'sleep'"
+        >
+          <IconMoon :size="13" /> 休眠/下线 <b>{{ stats.sleeping }}</b>
+        </button>
         <span class="cap-sep" aria-hidden="true"></span>
-        <span class="chip cap" title="所有磁盘总容量与已用空间">
-          <span class="cap-track"><span class="cap-fill" :style="{ width: capPct + '%', background: capColor }"></span></span>
+        <span class="chip cap" title="所有磁盘总容量与去重后已用空间">
+          <span class="cap-track"><span class="cap-fill" :style="{ width: Math.max(0, capPct) + '%', background: capColor }"></span></span>
           总容量 <b>{{ fmtBytes(stats.totalCap) }}</b>
           <span class="cap-used">已用 {{ fmtBytes(stats.totalUsed) }}（{{ capPct >= 0 ? capPct + '%' : '—' }}）</span>
         </span>
       </div>
 
       <div class="disklist-head">
-        <h2>物理磁盘</h2>
-        <span class="hint">休眠盘的 SMART 数据需确认后读取</span>
+        <h2>
+          物理磁盘
+          <span v-if="filterMode !== 'all'" class="filter-count">{{ filteredDisks.length }} / {{ disks.length }}</span>
+        </h2>
+        <div class="list-controls">
+          <label class="sort-select" title="调整磁盘卡片排序方式">
+            <span>排序</span>
+            <select v-model="sortMode">
+              <option value="volume">按卷</option>
+              <option value="health">按健康度</option>
+              <option value="temp">按温度</option>
+              <option value="capacity">按容量</option>
+            </select>
+          </label>
+        </div>
       </div>
-      <div class="disk-grid">
+
+      <div v-if="filteredDisks.length === 0" class="state-box filter-empty">
+        <p>当前筛选条件下没有匹配的磁盘。</p>
+        <button type="button" class="btn sm" @click="filterMode = 'all'">显示全部磁盘</button>
+      </div>
+
+      <div v-else class="disk-grid">
         <div
-          v-for="d in disks"
+          v-for="d in filteredDisks"
           :key="d.id"
           class="disk-card"
+          tabindex="0"
+          role="button"
+          :aria-label="`查看 ${d.model || d.id} 磁盘详情`"
           :style="{ '--rail': railColor(d.health) }"
           @click="open(d)"
+          @keydown.enter.self="open(d)"
+          @keydown.space.self.prevent="open(d)"
         >
           <div class="dc-head">
             <div class="disk-ico"><DiskTypeIcon :type="d.type" :size="20" /></div>
-            <div class="dc-vol" v-if="(d.volumePaths || []).length">{{ (d.volumePaths || [])[0] }}</div>
-            <div class="dc-vol none" v-else>{{ d.name }}</div>
-            <PowerBadge
-              v-if="d.powerState || d.hibernated"
-              :power-state="d.powerState"
-              :hibernated="d.hibernated"
-              pulse
-            />
-            <HealthBadge :grade="d.health" />
+            <div class="dc-vol" v-if="(d.volumePaths || []).length" :title="(d.volumePaths || []).join(', ')">{{ (d.volumePaths || []).join(", ") }}</div>
+            <div class="dc-vol none" v-else :title="d.name">{{ d.name }}</div>
+            <div class="dc-head-badges">
+              <PowerBadge
+                v-if="d.powerState || d.hibernated"
+                :power-state="d.powerState"
+                :hibernated="d.hibernated"
+                pulse
+              />
+              <HealthBadge :grade="d.health" />
+            </div>
           </div>
           <div class="dc-model-row">
             <span class="dc-model">{{ d.model || "未知型号" }}</span>
-            <span
-              v-if="d.userNote && editingNote !== d.id"
-              class="tag note" :title="d.userNote + '（点击编辑）'"
+            <button
+              v-if="!d.userNote && editingNote !== d.id"
+              type="button"
+              class="tag note-add"
+              title="添加备注"
               @click.stop="startNoteEdit(d)"
-            >{{ d.userNote }}</span>
-            <span v-else-if="editingNote !== d.id" class="tag note-add" title="添加备注" @click.stop="startNoteEdit(d)">＋ 备注</span>
+            >＋ 备注</button>
           </div>
+          <div
+            v-if="d.userNote && editingNote !== d.id"
+            class="dc-note-line"
+            tabindex="0"
+            role="button"
+            :title="d.userNote + '（点击编辑）'"
+            @click.stop="startNoteEdit(d)"
+            @keydown.enter.stop="startNoteEdit(d)"
+            @keydown.space.stop.prevent="startNoteEdit(d)"
+          >{{ d.userNote }}</div>
           <div v-if="editingNote === d.id" class="note-inline" @click.stop>
             <textarea
               v-model="noteDraft" rows="2" maxlength="200"
@@ -351,8 +448,8 @@ const capColor = computed(() => {
             ></textarea>
             <div class="note-inline-actions">
               <span class="note-count" :class="{ over: noteDraft.length >= 200 }">{{ noteDraft.length }}/200</span>
-              <button class="btn sm" :disabled="noteSaving" @click.stop="cancelNoteEdit">取消</button>
-              <button class="btn sm primary" :disabled="noteSaving" @click.stop="saveNote(d)">
+              <button type="button" class="btn sm" :disabled="noteSaving" @click.stop="cancelNoteEdit">取消</button>
+              <button type="button" class="btn sm mint" :disabled="noteSaving" @click.stop="saveNote(d)">
                 {{ noteSaving ? "保存中…" : "保存" }}
               </button>
             </div>
@@ -362,17 +459,17 @@ const capColor = computed(() => {
           <div class="disk-tags">
             <span :class="tagClass(d)">{{ d.interface }}</span>
             <span class="tag media" :class="d.type === 'HDD' ? 'media-hdd' : 'media-ssd'">{{ mediaTag(d) }}</span>
-            <span class="tag ctrl" v-if="d.controller">{{ d.controller }}</span>
             <span class="tag role" v-if="d.role" :class="roleClass(d.role)">{{ d.role }}</span>
-            <span class="tag bridge" v-if="d.bridge">{{ d.bridge }}</span>
             <span class="tag smart-deferred" v-if="d.smartDeferred">SMART 待读取</span>
+            <span class="tag subtle" v-if="d.controller">{{ d.controller }}</span>
+            <span class="tag subtle" v-if="d.bridge">{{ d.bridge }}</span>
           </div>
           <div class="dc-metrics">
             <div class="dm">
               <div class="dmk">容量</div>
               <div class="dmv">{{ fmtBytes(d.capacity) }}</div>
               <div class="minibar" v-if="d.usagePercent >= 0">
-                <span :style="{ width: d.usagePercent + '%', background: usageColor(d.usagePercent) }"></span>
+                <span :style="{ width: Math.min(100, Math.max(0, d.usagePercent)) + '%', background: usageColor(d.usagePercent) }"></span>
               </div>
             </div>
             <div class="dm">
@@ -383,7 +480,7 @@ const capColor = computed(() => {
               <div class="dmk">寿命已用</div>
               <div class="dmv">{{ d.percentUsed }}<span class="u">%</span></div>
               <div class="minibar">
-                <span :style="{ width: d.percentUsed + '%', background: lifeColor(d.percentUsed) }"></span>
+                <span :style="{ width: Math.min(100, Math.max(0, d.percentUsed)) + '%', background: lifeColor(d.percentUsed) }"></span>
               </div>
             </div>
           </div>
@@ -405,9 +502,15 @@ const capColor = computed(() => {
 </template>
 
 <style scoped>
-.tag.note { cursor: pointer; }
-.tag.note:hover { border-color: rgba(147,204,82,.55); background: rgba(147,204,82,.14); }
-.tag.note-add { cursor: pointer; color: var(--ink-3); border-style: dashed; }
+.ov-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.ov-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tag.note-add {
+  cursor: pointer; color: var(--ink-3); border-style: dashed; flex: none;
+  font-family: var(--font-sans); background: transparent;
+}
 .tag.note-add:hover { color: var(--fair); border-color: rgba(147,204,82,.5); background: rgba(147,204,82,.08); }
 .note-inline {
   display: flex; flex-direction: column; gap: 7px;
@@ -424,27 +527,33 @@ const capColor = computed(() => {
 .note-count { margin-right: auto; color: var(--ink-3); font-size: 11px; font-family: var(--font-mono); }
 .note-count.over { color: var(--crit); }
 .note-err { color: var(--crit); font-size: 12px; }
-.btn.sm { padding: 3px 9px; font-size: 11.5px; border-radius: 6px; }
-.btn.sm.primary { background: #4fe0b0; border-color: #4fe0b0; color: #053326; font-weight: 700; }
-.btn.sm.primary:hover:not(:disabled) { background: #6bf0c2; }
-/* inline stat strip (no cards) */
+/* interactive stat filter strip */
 .stat-strip {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
-  margin-bottom: 18px; padding: 0 2px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+  margin-bottom: 16px; padding: 0 2px;
 }
+.chip-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 999px;
+  padding: 4px 11px; font-size: 12.5px; color: var(--ink-2); line-height: 1.4;
+  font-family: var(--font-sans); cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s;
+}
+.chip-btn:hover { border-color: var(--line); color: var(--ink); background: var(--panel-3); }
+.chip-btn.active { border-color: rgba(63,193,212,.55); background: rgba(63,193,212,.12); color: var(--ink); }
+.chip-btn b { font-family: var(--font-mono); font-weight: 700; color: var(--ink); }
+.chip-btn svg { flex: none; }
+.chip-btn.total svg { color: var(--acc); }
+.chip-btn.ok svg, .chip-btn.ok b { color: var(--good); }
+.chip-btn.warn svg, .chip-btn.warn b { color: var(--warn); }
+.chip-btn.warn.zero svg, .chip-btn.warn.zero b { color: var(--ink-3); }
+.chip-btn.sleep svg, .chip-btn.sleep b { color: var(--acc); }
 .chip {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 12.5px; color: var(--ink-2); line-height: 1.4;
 }
 .chip b { font-family: var(--font-mono); font-weight: 700; color: var(--ink); }
-.chip svg { flex: none; }
-.chip.total svg { color: var(--acc); }
-.chip.ok svg { color: var(--good); }
-.chip.ok b { color: var(--good); }
-.chip.warn svg { color: var(--warn); }
-.chip.warn b { color: var(--warn); }
-.chip.warn.zero svg, .chip.warn.zero b { color: var(--ink-3); }
-.cap-sep { width: 1px; height: 16px; background: var(--line); margin: 0 4px; }
+.cap-sep { width: 1px; height: 16px; background: var(--line); margin: 0 2px; }
 .chip.cap { gap: 8px; }
 .cap-track {
   width: 88px; height: 6px; border-radius: 999px; overflow: hidden;
@@ -452,4 +561,23 @@ const capColor = computed(() => {
 }
 .cap-fill { display: block; height: 100%; border-radius: 999px; transition: width .4s ease; }
 .cap-used { color: var(--ink-3); font-size: 11.5px; }
+.filter-count {
+  margin-left: 6px; font-size: 12px; font-weight: 600;
+  color: var(--ink-3); font-family: var(--font-mono);
+}
+.list-controls { display: flex; align-items: center; gap: 10px; }
+.sort-select {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--ink-3);
+}
+.sort-select select {
+  background: var(--panel-3); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 6px; padding: 3px 8px; font-size: 12px; font-family: var(--font-sans);
+  cursor: pointer; outline: none;
+}
+.sort-select select:focus { border-color: var(--acc); }
+.filter-empty { padding: 32px 20px; }
+@media (max-width: 600px) {
+  .cap-sep { display: none; }
+}
 </style>

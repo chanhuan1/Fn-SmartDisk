@@ -4,7 +4,7 @@
 
 # Resolve the app target dir. When invoked via the /usr/local/bin symlink the
 # script's own dirname is wrong, so resolve the symlink to the real location.
-if [ -n "${TRIM_APPDEST}" ]; then
+if [ -n "${TRIM_APPDEST:-}" ]; then
     APP_DIR="${TRIM_APPDEST}"
 else
     SRC="$0"
@@ -19,6 +19,27 @@ else
     done
     # SRC now points at .../bin/smartdisk-cli inside the app target dir.
     APP_DIR="$(cd "$(dirname "$SRC")/.." && pwd)"
+fi
+
+export TRIM_APPDEST="${APP_DIR}"
+
+# Align CLI state directory with the running daemon so hibernate.json (offline
+# disks and user notes) is visible when invoked from an interactive SSH shell.
+if [ -z "${SMARTDISK_DATA_DIR:-}" ]; then
+    if [ -n "${TRIM_PKGVAR:-}" ]; then
+        export SMARTDISK_DATA_DIR="${TRIM_PKGVAR}"
+    elif [ -n "${TRIM_APPDATA:-}" ]; then
+        export SMARTDISK_DATA_DIR="${TRIM_APPDATA}"
+    elif [ -d "/var/apps/SmartDisk/var" ]; then
+        export SMARTDISK_DATA_DIR="/var/apps/SmartDisk/var"
+    else
+        for candidate in /vol*/@appdata/SmartDisk; do
+            if [ -d "$candidate" ]; then
+                export SMARTDISK_DATA_DIR="$candidate"
+                break
+            fi
+        done
+    fi
 fi
 
 BIN="${APP_DIR}/server/smartdisk"

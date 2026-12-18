@@ -34,12 +34,18 @@ func (c *Collector) annotateTopology(disks []model.Disk, roots []lsblkNode) {
 				if hopDepth < 1 {
 					hopDepth = 1
 				}
+				devPath := n.Path
+				if devPath == "" && n.Name != "" {
+					devPath = "/dev/" + n.Name
+				}
 				hop := model.ChainHop{
-					Name:  n.Name,
-					Type:  nodeTypeLabel(n),
-					Label: n.Label,
-					UUID:  n.UUID,
-					Depth: hopDepth,
+					Name:       n.Name,
+					DevicePath: devPath,
+					Type:       nodeTypeLabel(n),
+					FsType:     n.FsType,
+					Label:      n.Label,
+					UUID:       n.UUID,
+					Depth:      hopDepth,
 				}
 				if n.Name == root.Name {
 					hop.Type = n.FsType
@@ -51,6 +57,9 @@ func (c *Collector) annotateTopology(disks []model.Disk, roots []lsblkNode) {
 				hop.IsRaid = n.FsType == "linux_raid_member" || strings.HasPrefix(n.Type, "raid")
 				if v, err := n.Size.Int64(); err == nil {
 					hop.Size = v
+				}
+				if v, err := n.FsUsed.Int64(); err == nil {
+					hop.FsUsed = v
 				}
 				hop.MountPoint = mp
 				chain = append(chain, hop)

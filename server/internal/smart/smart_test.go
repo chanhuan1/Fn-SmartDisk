@@ -267,3 +267,182 @@ func TestRotationalPreservedWhenSmartReportsZeroRPM(t *testing.T) {
 		t.Errorf("lsblk-rotational disk downgraded by SMART rotation_rate=0: type=%v rot=%v", d.Type, d.Rotational)
 	}
 }
+
+func TestParseRealSmartctl7NVMeIntegerCapacityAndHealth(t *testing.T) {
+	payload := `{
+	  "device": {"name": "/dev/nvme0n1", "type": "nvme", "protocol": "NVMe"},
+	  "model_name": "WD_BLACK SN850X 2000GB",
+	  "serial_number": "WDS-REAL-1",
+	  "nvme_total_capacity": 2000398934016,
+	  "smart_status": {"passed": true},
+	  "nvme_smart_health_information_log": {
+	    "critical_warning": 2,
+	    "temperature": 42,
+	    "available_spare": 5,
+	    "available_spare_threshold": 10,
+	    "percentage_used": 10,
+	    "data_units_written": 1000,
+	    "power_on_hours": 100,
+	    "power_cycles": 20,
+	    "media_errors": 3
+	  }
+	}`
+	d := parse(t, payload)
+	if d.Capacity != 2000398934016 {
+		t.Fatalf("nvme integer capacity=%d want 2000398934016", d.Capacity)
+	}
+	Grade(&d)
+	if d.Health != model.GradeCritical {
+		t.Fatalf("nvme with critical_warning+media_errors+low_spare health=%v want 危; notes=%v", d.Health, d.HealthNotes)
+	}
+	joined := strings.Join(d.HealthNotes, " | ")
+	for _, want := range []string{"严重警告", "介质", "备用空间"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in NVMe health notes: %s", want, joined)
+		}
+	}
+}
+
+func TestParseRealSmartctl7ATASchema(t *testing.T) {
+	payload := `{
+	  "device": {"name": "/dev/sda", "type": "sat", "protocol": "ATA"},
+	  "model_name": "WDC WD40EFRX",
+	  "serial_number": "WD-REAL-7X",
+	  "rotation_rate": 5400,
+	  "ata_apm": {"enabled": true, "level": 128},
+	  "smart_support": {"available": true, "enabled": true},
+	  "smart_status": {"passed": true},
+	  "temperature": {"current": 36, "lifetime_min": 19, "lifetime_max": 48},
+	  "sata_phy_event_counters": {"table": [
+	    {"id": 1, "name": "Command failed due to ICRC error", "value": 2}
+	  ]},
+	  "ata_smart_self_test_log": {
+	    "standard": {
+	      "revision": 1,
+	      "table": [
+	        {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error", "passed": true}, "lifetime_hours": 500}
+	      ]
+	    }
+	  },
+	  "ata_smart_error_log": {
+	    "summary": {
+	      "revision": 1,
+	      "table": [
+	        {"error_number": 1, "lifetime_hours": 450, "error_description": "UNC error"}
+	      ]
+	    }
+	  },
+	  "ata_device_statistics": {
+	    "pages": [
+	      {
+	        "number": 1,
+	        "name": "General Statistics",
+	        "table": [
+	          {"offset": 8, "name": "Power-on Hours", "value": 600, "flags": {"value": 192, "string": "V--- ", "valid": true, "monitored_condition_met": false}},
+	          {"offset": 16, "name": "Number of Grown Defective Blocks", "value": 1, "flags": {"value": 200, "string": "V-M- ", "valid": true, "monitored_condition_met": true}}
+	        ]
+	      }
+	    ]
+	  },
+	  "ata_smart_attributes": {"table": []}
+	}`
+	d := parse(t, payload)
+	if d.APMLevel != 128 {
+		t.Errorf("ata_apm level=%d want 128", d.APMLevel)
+	}
+	if len(d.SelfTests) != 1 || !d.SelfTests[0].Passed {
+		t.Errorf("standard self-test log not parsed: %+v", d.SelfTests)
+	}
+	if len(d.ATAErrorLog) != 1 || d.ATAErrorLog[0].Description != "UNC error" {
+		t.Errorf("summary error log not parsed: %+v", d.ATAErrorLog)
+	}
+	if len(d.DevStats) != 2 || d.DevStats[0].Flagged || !d.DevStats[1].Flagged {
+		t.Errorf("device statistics flags object not parsed: %+v", d.DevStats)
+	}
+	if d.TempHistory == nil || d.TempHistory.Min != 19 || d.TempHistory.Max != 48 {
+		t.Errorf("temperature lifetime min/max not parsed: %+v", d.TempHistory)
+	}
+	if len(d.SATAPhy) != 1 || d.SATAPhy[0].Value != 2 {
+		t.Errorf("sata_phy_event_counters not parsed: %+v", d.SATAPhy)
+	}
+}
+
+func TestBridgePassthroughTokensAreValidSingleValues(t *testing.T) {
+	b := BridgeFor("152d", "0578", nil)
+	if strings.Contains(b.Passthrough, ",") {
+		t.Fatalf("invalid comma-joined passthrough: %q", b.Passthrough)
+	}
+	ord := PassthroughOrder(b)
+	if len(ord) < 2 || ord[0] != "sat" || ord[1] != "usbjmicron" {
+		t.Fatalf("JMS578 order=%v want [sat usbjmicron ...]", ord)
+	}
+	for _, p := range ord {
+		if strings.Contains(p, ",") {
+			t.Fatalf("invalid passthrough entry %q in %v", p, ord)
+		}
+	}
+	asm := BridgeFor("174c", "2364", nil)
+	if asm.Passthrough != "sntasmedia" {
+		t.Fatalf("ASM2364 passthrough=%q want sntasmedia", asm.Passthrough)
+	}
+}
+
+func TestDeriveATALifeCrucial202Samsung177AndAttr231(t *testing.T) {
+	// Crucial MX500: ID 202 Percent_Lifetime_Remain has Value=99 (remaining), Raw=1 (used).
+	crucial := []model.SmartAttr{
+		{ID: 202, Name: "Percent_Lifetime_Remain", Value: 99, RawValue: 1},
+	}
+	used, rem, _, _ := deriveATALife(crucial, VendorMicron)
+	if rem != 99 || used != 1 {
+		t.Fatalf("Crucial attr202: rem=%d used=%d want 99/1", rem, used)
+	}
+
+	// Non-table Samsung SSD: ID 177 Wear_Leveling_Count has Value=95 (remaining), Raw=180 (P/E cycles).
+	samsung := []model.SmartAttr{
+		{ID: 177, Name: "Wear_Leveling_Count", Value: 95, RawValue: 180},
+	}
+	used, rem, _, _ = deriveATALife(samsung, VendorSamsung)
+	if rem != 95 || used != 5 {
+		t.Fatalf("Samsung attr177: rem=%d used=%d want 95/5", rem, used)
+	}
+
+	// Intel/Kingston attr231 SSD_Life_Left with normalized Value=96 and Raw=0.
+	d := &model.Disk{Model: "INTEL SSDSC2KB480G8"}
+	attrs := []model.SmartAttr{{ID: 231, Name: "SSD_Life_Left", Value: 96, RawValue: 0}}
+	vrem, _, ok := deriveVendorLife(d, VendorIntel, attrs, 512)
+	if !ok || vrem != 96 {
+		t.Fatalf("attr231 normalized: ok=%v rem=%d want true/96", ok, vrem)
+	}
+
+	// Unrelated model containing S100 must NOT be misclassified as Phison.
+	if v := vendorOf("HGST HUS724040ALS100"); v == VendorPhison {
+		t.Fatalf("HGST HUS724040ALS100 wrongly matched VendorPhison")
+	}
+}
+
+func TestHealthChecksNVMeFailWithoutSmartSupportAndWhenFailed(t *testing.T) {
+	d := model.Disk{
+		Type:           model.TypeNVMe,
+		SmartAvail:     true,
+		SmartSupported: false,
+		SmartOK:        false,
+		NVMe:           &model.NVMeHealth{AvailableSpare: 100, AvailableSpareThresh: 10},
+	}
+	Grade(&d)
+	if d.Health != model.GradeCritical {
+		t.Fatalf("NVMe failing without smart_support got %v want 危", d.Health)
+	}
+
+	d2 := model.Disk{
+		Type:           model.TypeHDD,
+		SmartAvail:     true,
+		SmartSupported: true,
+		SmartEnabled:   true,
+		SmartOK:        true,
+		Attrs:          []model.SmartAttr{{ID: 3, Name: "Spin_Up_Time", Cn: "主轴启动时间", WhenFailed: "FAILING_NOW"}},
+	}
+	Grade(&d2)
+	if d2.Health != model.GradeCritical || !d2.Attrs[0].Critical {
+		t.Fatalf("FAILING_NOW attr not graded critical: health=%v attr=%+v", d2.Health, d2.Attrs[0])
+	}
+}
