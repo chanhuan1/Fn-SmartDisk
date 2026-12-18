@@ -4,6 +4,7 @@ web/node_modules/
 # build outputs
 web/tsconfig.tsbuildinfo
 server/web/dist/
+site/SmartDisk.fpk
 SmartDisk/app/www/
 SmartDisk/app/server/smartdisk
 dist/

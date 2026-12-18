@@ -457,6 +457,9 @@ svg { display: block; }
 .dl-links { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 14px; font-size: 13px; }
 .dl-links a { color: #8fe7e1; text-decoration: none; }
 .dl-links a:hover { text-decoration: underline; }
+.dl-alt { margin: 12px 0 0; font-size: 12px; color: #7f90a1; line-height: 1.6; }
+.dl-alt a { color: #8fe7e1; text-decoration: none; }
+.dl-alt a:hover { text-decoration: underline; }
 .dl-stats { margin-top: 20px; padding-top: 15px; border-top: 1px solid rgba(255, 255, 255, .08); font-size: 12.5px; color: #8b9cac; display: flex; flex-wrap: wrap; gap: 5px 12px; align-items: baseline; }
 .dl-stats strong { color: #e8eef5; font-family: var(--mono); font-size: 15px; }
 .release-stat b { font-weight: 600; color: #a9b9c8; }
@@ -601,7 +604,7 @@ svg { display: block; }
     </div>
     <div class="nav-actions">
       <a class="nav-gh" href="https://github.com/chanhuan1/Fn-SmartDisk" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#i-github"></use></svg>GitHub</a>
-      <a class="nav-dl" href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener">下载 .fpk</a>
+      <a class="nav-dl" href="SmartDisk.fpk" download="SmartDisk.fpk" title="从 Cloudflare Pages 直接下载 SmartDisk.fpk">下载 .fpk</a>
     </div>
   </div>
 </nav>
@@ -614,7 +617,7 @@ svg { display: block; }
       <h1>让冷备盘，<br>真正停下来。</h1>
       <p class="hero-lead">Fn-SmartDisk 把冷备机械盘切入<strong>内核级深度休眠</strong>：同步、卸载、停转，再从内核隔离。此后飞牛后台、文件管理器都无法把它唤醒——<strong>只有你能叫醒它</strong>。</p>
       <div class="hero-cta">
-        <a class="btn btn-teal btn-lg" href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#i-download"></use></svg>下载 .fpk</a>
+        <a class="btn btn-teal btn-lg" href="SmartDisk.fpk" download="SmartDisk.fpk"><svg aria-hidden="true"><use href="#i-download"></use></svg>下载 .fpk</a>
         <a class="btn btn-ghost btn-lg" href="#why">先看它怎么停<svg aria-hidden="true"><use href="#i-arrow"></use></svg></a>
       </div>
       <ul class="hero-trust">
@@ -622,7 +625,7 @@ svg { display: block; }
         <li>系统盘禁止操作</li>
         <li>SMART 采集只读</li>
         <li>管理员专属</li>
-        <li>约 3.3 MB · 无需命令行</li>
+        <li>约 3.3 MB · Cloudflare 直链 · 无需命令行</li>
       </ul>
     </div>
 
@@ -987,7 +990,7 @@ svg { display: block; }
       <ol class="steps3">
         <li class="reveal">
           <b>下载安装包</b>
-          <p>点右侧按钮打开 GitHub Releases，下载最新的 <code>SmartDisk.fpk</code>（当前 v1.4.0 · x86_64 · 约 3.3 MB）。</p>
+          <p>点右侧按钮直接从 Cloudflare Pages 下载 <code>SmartDisk.fpk</code>（当前 v1.4.0 · x86_64 · 约 3.3 MB）；如果直链较慢，也可以走 GitHub Releases。</p>
         </li>
         <li class="reveal" style="--d:80ms">
           <b>fnOS 应用中心 → 手动安装</b>
@@ -1003,10 +1006,11 @@ svg { display: block; }
           <img class="dl-icon" src="icon.png" alt="">
           <div><div class="dl-name">Fn-SmartDisk</div><div class="dl-meta">v1.4.0 · SmartDisk.fpk</div></div>
         </div>
-        <div class="dl-chips"><span class="dl-chip">fnOS x86_64</span><span class="dl-chip">约 3.3 MB</span><span class="dl-chip">MIT 开源</span><span class="dl-chip">管理员专用</span></div>
-        <a class="btn btn-teal btn-lg dl-btn" href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#i-download"></use></svg>去 GitHub 下载 .fpk</a>
+        <div class="dl-chips"><span class="dl-chip">fnOS x86_64</span><span class="dl-chip">约 3.3 MB</span><span class="dl-chip">Cloudflare 直链</span><span class="dl-chip">MIT 开源</span><span class="dl-chip">管理员专用</span></div>
+        <a class="btn btn-teal btn-lg dl-btn" href="SmartDisk.fpk" download="SmartDisk.fpk"><svg aria-hidden="true"><use href="#i-download"></use></svg>直接下载 .fpk（约 3.3 MB）</a>
+        <p class="dl-alt">下载源：Cloudflare Pages 同源直链 · 备用 <a href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener">GitHub Releases</a></p>
         <div class="dl-links">
-          <a href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener">全部版本与更新说明</a>
+          <a href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener">GitHub Releases（全部版本）</a>
           <a href="https://github.com/chanhuan1/Fn-SmartDisk" target="_blank" rel="noopener">GitHub 源码</a>
           <a href="https://github.com/chanhuan1/Fn-SmartDisk/issues" target="_blank" rel="noopener">问题反馈</a>
         </div>
@@ -1051,7 +1055,7 @@ svg { display: block; }
       </details>
       <details class="faq-item">
         <summary>需要命令行吗？支持 ARM 吗？</summary>
-        <div class="faq-a"><p>不需要命令行。在 GitHub Releases 下载 <code>.fpk</code>，去 fnOS 应用中心「手动安装」即可，Go 后端与前端都已打进安装包。</p><p>当前仅提供 x86_64 版本，ARM64 在路线图中；应用仅管理员可访问。</p></div>
+        <div class="faq-a"><p>不需要命令行。在介绍页点「下载 .fpk」即可（Cloudflare Pages 直链；如不可用可从 GitHub Releases 下载），拿到 <code>SmartDisk.fpk</code> 后去 fnOS 应用中心「手动安装」即可，Go 后端与前端都已打进安装包。</p><p>当前仅提供 x86_64 版本，ARM64 在路线图中；应用仅管理员可访问。</p></div>
       </details>
     </div>
   </div>
@@ -1062,13 +1066,13 @@ svg { display: block; }
     <h2 id="closing-title" class="reveal">该转的时候转，<br>该停的时候停。</h2>
     <p class="reveal" style="--d:80ms">把冷备盘的电源，交回你手里。</p>
     <div class="cta reveal" style="--d:140ms">
-      <a class="btn btn-teal btn-lg" href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#i-download"></use></svg>下载 Fn-SmartDisk v1.4.0</a>
+      <a class="btn btn-teal btn-lg" href="SmartDisk.fpk" download="SmartDisk.fpk"><svg aria-hidden="true"><use href="#i-download"></use></svg>下载 Fn-SmartDisk v1.4.0</a>
       <a class="btn btn-ghost btn-lg" href="https://github.com/chanhuan1/Fn-SmartDisk" target="_blank" rel="noopener"><svg aria-hidden="true" style="fill:currentColor;stroke:none"><use href="#i-github"></use></svg>查看 GitHub</a>
     </div>
     <footer class="foot">
       <span>Fn-SmartDisk v1.4.0 · 飞牛 fnOS 磁盘高级管理</span>
       <a href="https://github.com/chanhuan1/Fn-SmartDisk" target="_blank" rel="noopener">项目主页</a>
-      <a href="https://github.com/chanhuan1/Fn-SmartDisk/releases" target="_blank" rel="noopener">下载</a>
+      <a href="SmartDisk.fpk" download="SmartDisk.fpk">下载 .fpk</a>
       <a href="https://github.com/chanhuan1/Fn-SmartDisk/issues" target="_blank" rel="noopener">问题反馈</a>
       <span>MIT License · 第三方开源项目，与飞牛官方无隶属关系</span>
     </footer>
@@ -1544,5 +1548,7 @@ svg { display: block; }
 </script>
 </body>
 </html>
+
+
 
 

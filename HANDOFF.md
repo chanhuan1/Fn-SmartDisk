@@ -53,7 +53,7 @@
 | 数据面 | A(自检/错误/设备统计) + D(分区) + E(链路) + 容量使用 + 中文化 全部落地 |
 | 真机联调 | **部分** —— iframe 网关已修通；解析器仍需真实盘数据进一步校准 |
 | 自带 smartctl/nvme 二进制 | **机制已就位，二进制未放** —— 见第 7 节 |
-| 在线介绍页 | **已重做**（`site/index.html` 单文件：Apple 式发布页节奏 + 可点击 4 盘位仿真面板），桌面 1440 / 手机 390 截图与交互验收通过 |
+| 在线介绍页 | **已重做**（`site/index.html` 单文件：Apple 式发布页节奏 + 可点击 4 盘位仿真面板；主下载走 Cloudflare Pages 直链 `/SmartDisk.fpk`，GitHub Releases 作备用），桌面 1440 / 手机 390 截图与交互验收通过 |
 
 **环境提醒（重要）：** 开发机为 macOS 27 (Tahoe)，Go 仍要求 1.24+。本次已通过 Homebrew 安装 Go 1.27.3，`go test -race`、`go vet` 和静态 Linux 交叉编译均使用该工具链验证。
 
@@ -61,7 +61,7 @@
 
 ### 1.4.0 变更（全栈稳定性修复与界面交互升级）
 
-后端、脚本与站点完成 23 项 bug 修复与加固（包括并发采集与电源状态机竞态修复、存储链多分支识别、SMART 解析边界修复、IPC/HTTP 鉴权与资源清理强化等）；前端落地 14 项 UI/UX 升级：总览页支持按状态筛选与多维排序并修正骨架屏高度；详情页增加区块快速跳转、型号/序列号/WWN 一键复制、触屏友好 SMART 说明、多分支树形存储链、温度区间高亮与刻度标注及无闪烁原地刷新；电源页补齐移动端卷与容量展示、禁用原因可见提示、日志清空二次确认及直达详情跳转；统一导航层级、按钮色系 Token 与键盘可访问性。站点介绍页同步重做为单文件产品发布页：以「让冷备盘真正停下来」为主线，采用暗 / 亮 / 灰交替的 Apple 式长页节奏（Hero → 普通待机对比 → 四步流程 → 保护规则 → Bento → 对比表 → 安装下载 → FAQ → 收尾 CTA），并在 Hero 内嵌可点击的 4 盘位 fnOS 仿真面板：sdb 冷备盘走完整「深度休眠 → 四步日志 → 已下线 → 唤醒」流程，sdc 必须勾选 RAID 降级与读写风险双重确认，sda 系统盘与 nvme0 SSD 禁用；全部 CSS / JS / SVG 内联，无外链资源，保留 teal 品牌色与 GitHub Release 下载统计。
+后端、脚本与站点完成 23 项 bug 修复与加固（包括并发采集与电源状态机竞态修复、存储链多分支识别、SMART 解析边界修复、IPC/HTTP 鉴权与资源清理强化等）；前端落地 14 项 UI/UX 升级：总览页支持按状态筛选与多维排序并修正骨架屏高度；详情页增加区块快速跳转、型号/序列号/WWN 一键复制、触屏友好 SMART 说明、多分支树形存储链、温度区间高亮与刻度标注及无闪烁原地刷新；电源页补齐移动端卷与容量展示、禁用原因可见提示、日志清空二次确认及直达详情跳转；统一导航层级、按钮色系 Token 与键盘可访问性。站点介绍页同步重做为单文件产品发布页：以「让冷备盘真正停下来」为主线，采用暗 / 亮 / 灰交替的 Apple 式长页节奏（Hero → 普通待机对比 → 四步流程 → 保护规则 → Bento → 对比表 → 安装下载 → FAQ → 收尾 CTA），并在 Hero 内嵌可点击的 4 盘位 fnOS 仿真面板：sdb 冷备盘走完整「深度休眠 → 四步日志 → 已下线 → 唤醒」流程，sdc 必须勾选 RAID 降级与读写风险双重确认，sda 系统盘与 nvme0 SSD 禁用；全部 CSS / JS / SVG 内联，无外链资源，保留 teal 品牌色与 GitHub Release 下载统计；主下载按钮走 Cloudflare Pages 同源直链 `/SmartDisk.fpk`（部署时由工作流从 `SmartDisk/SmartDisk.fpk` 暂存），GitHub Releases 作为备用入口。
 
 ### 1.3.0 变更（统一网关、安全鉴权与移动端启动）
 
@@ -163,7 +163,7 @@
 │  ├─ shot.mjs / shot_scroll.mjs  无头 Chrome 截图脚本（CDP，验证 UI 用）
 │  ├─ set-secrets.mjs          一次性写入 Cloudflare Pages 部署所需 GitHub Secrets
 │  └─ bin/                     （空）放 linux/x86_64 静态 smartctl、nvme
-├─ site/                       Cloudflare Pages 在线介绍页（site/index.html 单文件 + icon.png）
+├─ site/                       Cloudflare Pages 在线介绍页（index.html 单文件 + _headers + icon.png；SmartDisk.fpk 部署时暂存、不入库）
 ├─ .github/workflows/deploy.yml  push master 自动部署 Pages
 ├─ wrangler.jsonc              Cloudflare Pages 项目配置（fn-smartdisk）
 ├─ README.md                   项目说明
@@ -527,11 +527,12 @@ iframe 网关已修通，但**解析器面对的是千差万别的真实盘**，
 
 **仓库结构**：GitHub 仓库根目录就是本工程根目录（`server/`、`web/`、`SmartDisk/`、`site/` 等）；`dist/`、`node_modules/` 等本地产物不入库，发布产物 `SmartDisk/SmartDisk.fpk` 随版本入库更新。本地目录如需重新接入仓库：`git init` 后把 `origin` 指向 <https://github.com/chanhuan1/Fn-SmartDisk.git>，`git fetch origin master && git checkout -f -B master origin/master` 即可（会以远端为准覆盖工作区，注意先备份本地未提交改动）。
 
-**在线介绍页**：`site/index.html` 是单文件纯静态产品介绍页（内联 CSS / JS / SVG，仅额外使用 `icon.png`），部署在 Cloudflare Pages，域名 <https://fn-smartdisk.pages.dev>。它只是项目宣传、下载与安装指引，与 fnOS 应用本体无运行时依赖。页面以「让冷备盘真正停下来」为主线，内嵌可交互的 4 盘位 fnOS 仿真面板；改介绍页只需改 `site/index.html`（详见第 9 节「改介绍页」），push 到 master 后自动上线。
+**在线介绍页**：`site/index.html` 是单文件纯静态产品介绍页（内联 CSS / JS / SVG，仅额外使用 `icon.png`），部署在 Cloudflare Pages，域名 <https://fn-smartdisk.pages.dev>。它只是项目宣传、下载与安装指引，与 fnOS 应用本体无运行时依赖。页面以「让冷备盘真正停下来」为主线，内嵌可交互的 4 盘位 fnOS 仿真面板；改介绍页只需改 `site/index.html`（详见第 9 节「改介绍页」），push 到 master 后自动上线。页面主下载入口是同源直链 <https://fn-smartdisk.pages.dev/SmartDisk.fpk>（由工作流在部署前从 `SmartDisk/SmartDisk.fpk` 复制进 `site/`，`site/_headers` 设置附件下载头），GitHub Releases 作为备用入口。
 
-**自动部署**：`.github/workflows/deploy.yml` 在每次 push 到 `master`（或手动 workflow_dispatch）时，用 wrangler 执行 `wrangler pages deploy site --project-name fn-smartdisk --branch master`。所需 Secrets 有两个，`tools/set-secrets.mjs` 是一次性写入工具：
+**自动部署**：`.github/workflows/deploy.yml` 在每次 push 到 `master`（或手动 workflow_dispatch）时运行：checkout → 将 `SmartDisk/SmartDisk.fpk` 复制为 `site/SmartDisk.fpk`（直链下载产物）→ 安装 wrangler → 执行 `wrangler pages deploy site --project-name fn-smartdisk --branch master`。所需 Secrets 有两个，`tools/set-secrets.mjs` 是一次性写入工具：
 
 - `CF_API_TOKEN`：Cloudflare API Token（需 Pages 部署权限）
 - `CF_ACCOUNT_ID`：Cloudflare 账户 ID
 
-**部署排错**：Actions 失败先看 Secret 是否齐全、Token 是否过期；页面不更新时确认 workflow 是否跑完、以及浏览器缓存（介绍页为静态资源，可强刷）。`wrangler.jsonc` 仅声明 Pages 项目名与静态资源目录，本地预览可 `npx wrangler pages dev site`。
+**GitHub Release**：正式版本在 GitHub Releases 以标签 `vX.Y.Z` 发布，资产为 `SmartDisk.fpk` 与 `SHA256SUMS.txt`（一行 `<sha256>  SmartDisk.fpk`）；`dist/` 是本地构建产物（不入库），可另按 `<sha256>  SmartDisk_<ver>_x86_64.fpk` 留档。Actions 失败先看 Secret 是否齐全、Token 是否过期；页面不更新时确认 workflow 是否跑完、以及浏览器缓存（介绍页为静态资源，可强刷）。`wrangler.jsonc` 仅声明 Pages 项目名与静态资源目录，本地预览可 `npx wrangler pages dev site`。
+
